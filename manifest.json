@@ -1,0 +1,85 @@
+{
+ "schema": 1,
+ "product": "M6 Vortex",
+ "version": "3.1.2",
+ "requires": "3.1.1",
+ "notes": "8 new M6 sounds in Library.",
+ "created": "2026-12-27T00:35:07.956Z",
+ "files": [
+  {
+   "path": "panel/catalog/effects.json",
+   "size": 879875,
+   "sha256": "3785df930c080c35b5e60bac2fff5704aab725223d32fcd925aac8937383005a"
+  },
+  {
+   "path": "panel/css/library.css",
+   "size": 13200,
+   "sha256": "88bda865b8d8ab1b2d7159adec00244d4045ca5bfe0df90b6fcf955eabf14625"
+  },
+  {
+   "path": "panel/CSXS/manifest.xml",
+   "size": 1793,
+   "sha256": "973269d744b7579fd9f21f2b397c443b56c0f36d45bd9fdbd3eb3bb7ca1c5399"
+  },
+  {
+   "path": "panel/index.html",
+   "size": 13725,
+   "sha256": "665ad3b38d5c0d630e0a0894f489f7065c057c37c83954881a6a809c9a2575b6"
+  },
+  {
+   "path": "panel/js/medialib_core.js",
+   "size": 26026,
+   "sha256": "4d2bb5bc3a369cc05dc832e91bb10378ddebbd45ba44a0b734fc4e1f79006034"
+  },
+  {
+   "path": "panel/js/medialib_ui.js",
+   "size": 50676,
+   "sha256": "96e639aee21dbcf2438a92eb2bf45f9d72828ec5fd60a89295f8159b0efb772d"
+  },
+  {
+   "path": "panel/sounds/index.json",
+   "size": 137,
+   "sha256": "6ca8d946f7f947ef19287d0dff7bd643fb6815ac2ee538c4d3cf1d957cfc1b28"
+  },
+  {
+   "path": "panel/sounds/M6 Sounds/Flash Pop.wav",
+   "size": 441640,
+   "sha256": "1459dc004d7c577fa2546329387a9173a29bd7f927045d5bf7019d0c291203e0"
+  },
+  {
+   "path": "panel/sounds/M6 Sounds/Glitch Burst.wav",
+   "size": 259240,
+   "sha256": "2f143f17faf0e6fb178bac45de70ede477638e18896b04326b651a64d8880db7"
+  },
+  {
+   "path": "panel/sounds/M6 Sounds/Impact Deep.wav",
+   "size": 921640,
+   "sha256": "8cbf649ba63197cd40530ab91b353f018601df263a0bf271fa0f6faa79afbecf"
+  },
+  {
+   "path": "panel/sounds/M6 Sounds/Riser to Hit.wav",
+   "size": 1152036,
+   "sha256": "0d5fb5cb2c8dccfeda9dcf795898d542a56d161bdfdb22ba52a267537a9821c3"
+  },
+  {
+   "path": "panel/sounds/M6 Sounds/Speed Ramp Down.wav",
+   "size": 345640,
+   "sha256": "4609a5e5f0aba522dc3b5c93718ccf8ee28b679004e490a411263e166ed4d255"
+  },
+  {
+   "path": "panel/sounds/M6 Sounds/Spin Seamless.wav",
+   "size": 364840,
+   "sha256": "ad798d95405ccf1537409f6a398bdd803000c4ea92e02e18371f0e188da8acf9"
+  },
+  {
+   "path": "panel/sounds/M6 Sounds/Whoosh Fast.wav",
+   "size": 215080,
+   "sha256": "34a21bc4248431793af991cdca233415b8d6e1afa4ec4b8eb01512361d73fce0"
+  },
+  {
+   "path": "panel/sounds/M6 Sounds/Whoosh Heavy.wav",
+   "size": 460840,
+   "sha256": "9372f4b1b9cff5c46e88f57965d24d8c85e7ae99caf2c7773c7f8df9bb402007"
+  }
+ ]
+}

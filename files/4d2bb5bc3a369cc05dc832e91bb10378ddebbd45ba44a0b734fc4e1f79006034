@@ -1,0 +1,413 @@
+/* M6 Vortex - Library (sounds and overlays): files on disk.
+ *
+ * The library lives in Documents\M6 Vortex Library\Sounds|Overlays\<folder>\<file>. Files are COPIED in,
+ * so they survive projects, plug-in updates and an uninstall; originals are never touched.
+ * One level of folders. Nothing is overwritten: a clash gets " (2)", " (3)", ...
+ * Delete: the item is moved to <root>\.trash\<token> at once (so Undo is a plain move back), and the
+ * trash entry is sent to the Windows Recycle Bin when the Undo time is over, or at the next start.
+ *
+ * Node only (CEP --enable-nodejs). Everything system-specific is injected so it can be tested.
+ */
+(function (root, factory) {
+  // CEP with Node (mixed context) defines "module" in the page too, so the page global is always set as well.
+  var api = factory();
+  if (typeof module === "object" && module.exports) module.exports = api;
+  if (root && typeof root === "object") root.M6LibCore = api;
+})(typeof window !== "undefined" ? window : this, function () {
+  "use strict";
+
+  var TYPES = {
+    sounds: { dir: "Sounds", ext: [".wav", ".mp3", ".aif", ".aiff", ".m4a"] },
+    overlays: { dir: "Overlays", ext: [".mp4", ".mov", ".png", ".jpg", ".jpeg"] }
+  };
+  var MARGIN = 200 * 1024 * 1024;        // keep this much free after copying
+  var BAD = /[<>:"\/\\|?*\x00-\x1f]/;
+
+  function createLibrary(d) {
+    var fs = d.fs, path = d.path;
+    var root = d.root;
+    var stateFile = d.stateFile;
+    var cacheDir = d.cacheDir;
+    // Built-in sounds ship inside the panel (d.builtInDir/<Folder>/*.wav). They show as folders whose id starts
+    // with "@" (display name without it), are read-only, and are copied to <root>/M6 Sounds when first added,
+    // so a project keeps working after an update or an uninstall.
+    var builtInDir = d.builtInDir || null;
+    var BUILTIN = "@";
+    function isBuiltIn(folder) { return String(folder || "").charAt(0) === BUILTIN; }
+    function readOnly(folder) { if (isBuiltIn(folder)) throw err("BUILTIN", "M6 sounds are built in: they can't be renamed, deleted or changed."); }
+    function folderDir(type, folder) { return isBuiltIn(folder) ? path.join(builtInDir || "", folder.slice(1)) : path.join(typeDir(type), folder); }
+
+    function err(code, message, extra) { var e = new Error(message); e.code = code; if (extra) for (var k in extra) e[k] = extra[k]; return e; }
+    function typeDir(type) { if (!TYPES[type]) throw err("TYPE", "Unknown type " + type); return path.join(root, TYPES[type].dir); }
+    function ensure() { Object.keys(TYPES).forEach(function (t) { fs.mkdirSync(typeDir(t), { recursive: true }); }); }
+    function allowed(type, name) { return TYPES[type].ext.indexOf(path.extname(name).toLowerCase()) >= 0; }
+    function isDir(p) { try { return fs.statSync(p).isDirectory(); } catch (e) { return false; } }
+    function isFile(p) { try { return fs.statSync(p).isFile(); } catch (e) { return false; } }
+    function byName(a, b) { return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }); }
+    function same(a, b) { return a.toLowerCase() === b.toLowerCase(); }
+
+    function checkName(name) {
+      var n = String(name == null ? "" : name).trim();
+      if (!n) throw err("NAME", "Type a name.");
+      if (n.length > 120) throw err("NAME", "That name is too long (120 characters at most).");
+      if (BAD.test(n)) throw err("NAME", "A name can't contain any of these: \\ / : * ? \" < > |");
+      if (/^\.+$/.test(n) || /[. ]$/.test(n)) throw err("NAME", "A name can't end with a dot or a space.");
+      if (/^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i.test(n)) throw err("NAME", "Windows reserves that name. Pick another one.");
+      if (n.charAt(0) === BUILTIN) throw err("NAME", "A name can't start with @.");
+      return n;
+    }
+
+    function folders(type) {
+      ensure();
+      var dir = typeDir(type);
+      var own = fs.readdirSync(dir).filter(function (n) { return n.charAt(0) !== "." && n.charAt(0) !== BUILTIN && isDir(path.join(dir, n)); })
+        .map(function (n) { return { name: n, label: n, path: path.join(dir, n), count: countIn(type, path.join(dir, n)) }; }).sort(byName);
+      return builtIns(type).concat(own);
+    }
+    function builtIns(type) {
+      if (type !== "sounds" || !builtInDir || !isDir(builtInDir)) return [];
+      return fs.readdirSync(builtInDir).filter(function (n) { return n.charAt(0) !== "." && isDir(path.join(builtInDir, n)); })
+        .map(function (n) { var p = path.join(builtInDir, n); return { name: BUILTIN + n, label: n, builtIn: true, path: p, count: countIn(type, p) }; })
+        .filter(function (f) { return f.count > 0; }).sort(byName);
+    }
+    function countIn(type, dir) {
+      try { return fs.readdirSync(dir).filter(function (n) { return allowed(type, n); }).length; } catch (e) { return 0; }
+    }
+    function files(type, folder) {
+      var dir = folderDir(type, folder);
+      if (!isDir(dir)) throw err("MISSING", "The folder “" + label(folder) + "” is not there any more.");
+      var out = [], bi = isBuiltIn(folder);
+      fs.readdirSync(dir).forEach(function (n) {
+        if (!allowed(type, n)) return;
+        var p = path.join(dir, n);
+        try { var s = fs.statSync(p); if (s.isFile()) out.push({ name: n, folder: folder, path: p, size: s.size, mtime: s.mtimeMs, builtIn: bi }); } catch (e) { /* vanished */ }
+      });
+      return out.sort(byName);
+    }
+    function label(folder) { return isBuiltIn(folder) ? folder.slice(1) : folder; }
+    // Built-in sound -> its own copy in <root>/M6 Sounds (made once, refreshed if the built-in one changed).
+    function keepCopy(f) {
+      if (!f.builtIn) return f.path;
+      var dir = path.join(root, "M6 Sounds"), dst = path.join(dir, f.name);
+      fs.mkdirSync(dir, { recursive: true });
+      var s = null; try { s = fs.statSync(dst); } catch (e) {}
+      if (!s || s.size !== f.size) {
+        var tmp = dst + ".part";
+        fs.copyFileSync(f.path, tmp); fs.renameSync(tmp, dst);
+      }
+      return dst;
+    }
+    // ---- M6 sounds that come with the panel ------------------------------------------------------
+    // srcRoot/<Folder>/*.wav (+ srcRoot/index.json {version}) are copied ONCE into Sounds/<Folder> as an ordinary
+    // folder (rename, delete, undo as usual). A flag per folder and version, next to the state file, makes sure a
+    // folder or file the user deleted never comes back by itself. An existing folder only gets the missing files;
+    // nothing is overwritten. If the copy fails, no flag is written, so the next opening tries again.
+    var seedFile = stateFile ? path.join(path.dirname(stateFile), "library_seed.json") : null;
+    function seedSounds(srcRoot) {
+      var res = { ok: true, added: [], folders: [] };
+      if (!srcRoot || !seedFile || !isDir(srcRoot)) return res;
+      var flags = {}; try { flags = JSON.parse(fs.readFileSync(seedFile, "utf8").replace(/^\uFEFF/, "")) || {}; } catch (e) { flags = {}; }
+      var version = 1; try { version = JSON.parse(fs.readFileSync(path.join(srcRoot, "index.json"), "utf8")).version || 1; } catch (e) {}
+      var changed = false;
+      try { ensure(); } catch (e) { return { ok: false, added: [], folders: [], error: "Could not make the library folder: " + e.message }; }
+      fs.readdirSync(srcRoot).forEach(function (folder) {
+        var from = path.join(srcRoot, folder);
+        if (folder.charAt(0) === "." || !isDir(from) || flags[folder] === version || !res.ok) return;
+        var to = path.join(typeDir("sounds"), folder), had = isDir(to);
+        try {
+          fs.mkdirSync(to, { recursive: true });
+          fs.readdirSync(from).filter(function (n) { return allowed("sounds", n); }).forEach(function (n) {
+            if (existsCI(to, n)) return;                       // never overwrite what is there
+            var tmp = path.join(to, "." + n + ".part");
+            fs.copyFileSync(path.join(from, n), tmp); fs.renameSync(tmp, path.join(to, n));
+            res.added.push(folder + "/" + n);
+          });
+          flags[folder] = version; changed = true; res.folders.push({ name: folder, existed: had });
+        } catch (e) {
+          var full = e && /ENOSPC/.test(e.code || e.message);
+          try { fs.readdirSync(to).forEach(function (n) { if (/^\..*\.part$/.test(n)) fs.unlinkSync(path.join(to, n)); }); } catch (e2) {}
+          res.ok = false;
+          res.error = (full ? "The drive is full, so the M6 sounds could not be copied into the Library." : "Could not copy the M6 sounds into the Library (" + (e && e.message) + ").") +
+                      " M6 Vortex tries again next time the panel opens.";
+        }
+      });
+      if (changed) {
+        try { fs.mkdirSync(path.dirname(seedFile), { recursive: true }); fs.writeFileSync(seedFile, JSON.stringify(flags, null, 1), "utf8"); }
+        catch (e) { res.ok = false; res.error = "Could not save that the M6 sounds were added (" + e.message + "). They may be offered again."; }
+      }
+      return res;
+    }
+    function allFiles(type) {
+      var out = [];
+      folders(type).forEach(function (f) { try { out = out.concat(files(type, f.name)); } catch (e) {} });
+      return out;
+    }
+    function existsCI(dir, name) {
+      try { return fs.readdirSync(dir).some(function (n) { return same(n, name); }); } catch (e) { return false; }
+    }
+    function uniqueName(dir, name, taken) {
+      var ext = path.extname(name), base = name.slice(0, name.length - ext.length), n = name, i = 2;
+      while (existsCI(dir, n) || (taken && taken[n.toLowerCase()])) n = base + " (" + (i++) + ")" + ext;
+      return n;
+    }
+
+    function createFolder(type, name) {
+      ensure();
+      var n = checkName(name), dir = typeDir(type);
+      if (existsCI(dir, n)) throw err("EXISTS", "There is already a folder called “" + n + "”.");
+      fs.mkdirSync(path.join(dir, n));
+      return n;
+    }
+
+    // ---- state: favourites and "used in a project" ----------------------------------------------
+    function readState() {
+      try { var s = JSON.parse(fs.readFileSync(stateFile, "utf8").replace(/^\uFEFF/, "")); return { favorites: s.favorites || [], used: s.used || {} }; }
+      catch (e) { return { favorites: [], used: {} }; }
+    }
+    function writeState(s) {
+      try {
+        fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+        var body = JSON.stringify({ schema: 1, favorites: s.favorites, used: s.used }, null, 1);
+        fs.writeFileSync(stateFile + ".tmp", body, "utf8");
+        // Windows: a virus scanner or indexer can hold the old file for a moment; try again, then write in place.
+        for (var i = 0; i < 5; i++) {
+          try { fs.renameSync(stateFile + ".tmp", stateFile); return true; }
+          catch (e) { var until = Date.now() + 30; while (Date.now() < until) { /* short wait */ } }
+        }
+        fs.writeFileSync(stateFile, body, "utf8");
+        try { fs.unlinkSync(stateFile + ".tmp"); } catch (e) {}
+        return true;
+      } catch (e) { return false; }
+    }
+    function key(type, folder, name) { return type + "/" + folder + (name ? "/" + name : ""); }
+    function rekey(oldPrefix, newPrefix) {
+      var s = readState(), lo = oldPrefix.toLowerCase();
+      var fix = function (k) { var kl = k.toLowerCase(); return kl === lo || kl.indexOf(lo + "/") === 0 ? newPrefix + k.slice(oldPrefix.length) : k; };
+      s.favorites = s.favorites.map(fix);
+      var u = {}; Object.keys(s.used).forEach(function (k) { u[fix(k)] = s.used[k]; }); s.used = u;
+      writeState(s);
+    }
+    function dropKeys(prefix) {
+      var s = readState(), lo = prefix.toLowerCase();
+      var keep = function (k) { var kl = k.toLowerCase(); return !(kl === lo || kl.indexOf(lo + "/") === 0); };
+      s.favorites = s.favorites.filter(keep);
+      Object.keys(s.used).forEach(function (k) { if (!keep(k)) delete s.used[k]; });
+      writeState(s);
+    }
+    function isFavorite(type, folder, name) { var k = key(type, folder, name).toLowerCase(); return readState().favorites.some(function (f) { return f.toLowerCase() === k; }); }
+    function setFavorite(type, folder, name, on) {
+      var s = readState(), k = key(type, folder, name), kl = k.toLowerCase();
+      s.favorites = s.favorites.filter(function (f) { return f.toLowerCase() !== kl; });
+      if (on) s.favorites.push(k);
+      return writeState(s);
+    }
+    function favorites(type) {
+      var out = [];
+      readState().favorites.forEach(function (k) {
+        var p = k.split("/"); if (p[0] !== type || p.length !== 3) return;
+        var f = path.join(folderDir(type, p[1]), p[2]);
+        try { var s = fs.statSync(f); out.push({ name: p[2], folder: p[1], path: f, size: s.size, mtime: s.mtimeMs, builtIn: isBuiltIn(p[1]) }); } catch (e) {}
+      });
+      return out.sort(byName);
+    }
+    function markUsed(type, folder, name, project) {
+      var s = readState(), k = key(type, folder, name);
+      var list = s.used[k] || [];
+      if (list.indexOf(project) < 0) list.push(project);
+      s.used[k] = list.slice(-20);
+      return writeState(s);
+    }
+    // Projects that used the item (a file, or any file in a folder).
+    function usedBy(type, folder, name) {
+      var s = readState(), lo = key(type, folder, name).toLowerCase(), out = {}, files = 0;
+      Object.keys(s.used).forEach(function (k) {
+        var kl = k.toLowerCase();
+        if (kl === lo || (!name && kl.indexOf(lo + "/") === 0)) { files++; s.used[k].forEach(function (p) { out[p] = 1; }); }
+      });
+      return { files: files, projects: Object.keys(out) };
+    }
+
+    // ---- rename ------------------------------------------------------------------------------
+    function renameFolder(type, oldName, newName) {
+      readOnly(oldName);
+      var n = checkName(newName), dir = typeDir(type), from = path.join(dir, oldName);
+      if (!isDir(from)) throw err("MISSING", "The folder “" + oldName + "” is not there any more.");
+      if (n === oldName) return n;
+      if (!same(n, oldName) && existsCI(dir, n)) throw err("EXISTS", "There is already a folder called “" + n + "”.");
+      fs.renameSync(from, path.join(dir, n));
+      rekey(key(type, oldName), key(type, n));
+      return n;
+    }
+    function renameFile(type, folder, oldName, newBase) {
+      readOnly(folder);
+      var ext = path.extname(oldName), base = String(newBase == null ? "" : newBase).trim();
+      if (base.toLowerCase().slice(-ext.length) === ext.toLowerCase() && ext) base = base.slice(0, base.length - ext.length);
+      var n = checkName(base + ext), dir = path.join(typeDir(type), folder), from = path.join(dir, oldName);
+      if (!isFile(from)) throw err("MISSING", "“" + oldName + "” is not there any more.");
+      if (n === oldName) return n;
+      if (!same(n, oldName) && existsCI(dir, n)) throw err("EXISTS", "There is already a file called “" + n + "” here.");
+      fs.renameSync(from, path.join(dir, n));
+      rekey(key(type, folder, oldName), key(type, folder, n));
+      return n;
+    }
+
+    // ---- import (copy) -------------------------------------------------------------------------
+    // sources: file and folder paths from Windows. Folders are searched (sub-folders too) for this type's files.
+    function planImport(type, sources) {
+      var plan = { type: type, files: [], bytes: 0, skipped: [], missing: [] };
+      var seen = {};
+      function addFile(p) {
+        var k = p.toLowerCase(); if (seen[k]) return; seen[k] = 1;
+        if (!allowed(type, p)) { plan.skipped.push(p); return; }
+        try { var s = fs.statSync(p); plan.files.push({ src: p, name: path.basename(p), size: s.size }); plan.bytes += s.size; }
+        catch (e) { plan.missing.push(p); }
+      }
+      function walk(dir, depth) {
+        var names; try { names = fs.readdirSync(dir); } catch (e) { plan.missing.push(dir); return; }
+        names.forEach(function (n) {
+          var p = path.join(dir, n), st; try { st = fs.statSync(p); } catch (e) { return; }
+          if (st.isDirectory()) { if (depth < 8 && n.charAt(0) !== ".") walk(p, depth + 1); }
+          else addFile(p);
+        });
+      }
+      (sources || []).forEach(function (p) {
+        var st; try { st = fs.statSync(p); } catch (e) { plan.missing.push(p); return; }
+        if (st.isDirectory()) walk(p, 0); else addFile(p);
+      });
+      return plan;
+    }
+    function copyOne(src, dst, onBytes, isCancelled) {
+      return new Promise(function (resolve, reject) {
+        var out, inp, done = false;
+        function fail(e) {
+          if (done) return; done = true;
+          try { inp && inp.destroy(); } catch (x) {}
+          var finish = function () { try { fs.unlinkSync(dst); } catch (x) {} reject(e); };
+          if (out) { out.on("close", finish); try { out.destroy(); } catch (x) { finish(); } setTimeout(finish, 500); } else finish();
+        }
+        try { out = fs.createWriteStream(dst, { flags: "wx" }); } catch (e) { reject(e); return; }
+        out.on("error", fail);
+        out.on("open", function () {
+          inp = fs.createReadStream(src);
+          inp.on("error", fail);
+          inp.on("data", function (c) { if (isCancelled && isCancelled()) { fail(err("CANCELLED", "Cancelled.")); return; } onBytes(c.length); });
+          inp.pipe(out);
+        });
+        out.on("finish", function () { if (!done) { done = true; resolve(); } });
+      });
+    }
+    // Copies plan.files into <type>/<folder>. progress({done, total, bytes, totalBytes, name}).
+    function importFiles(plan, folder, progress, isCancelled) {
+      if (isBuiltIn(folder)) return Promise.reject(err("BUILTIN", "M6 Sounds is built in. Pick one of your folders to add files."));
+      var dir = path.join(typeDir(plan.type), folder);
+      if (!isDir(dir)) return Promise.reject(err("MISSING", "The folder “" + folder + "” is not there any more."));
+      var free = d.freeSpace ? d.freeSpace(root) : Promise.resolve(Infinity);
+      return Promise.resolve(free).then(function (freeBytes) {
+        if (freeBytes != null && plan.bytes + MARGIN > freeBytes)
+          throw err("NOSPACE", "Not enough free space: these files need " + mb(plan.bytes) + ", and the drive must keep 200 MB spare. It has " + mb(freeBytes) + " free.", { need: plan.bytes, free: freeBytes });
+        var copied = [], bytes = 0, taken = {}, i = 0;
+        function next() {
+          if (i >= plan.files.length) return Promise.resolve({ ok: true, copied: copied, skipped: plan.skipped, missing: plan.missing });
+          var f = plan.files[i++];
+          if (isCancelled && isCancelled()) return Promise.resolve({ ok: false, cancelled: true, copied: copied, error: "Cancelled." });
+          if (!isFile(f.src)) { plan.missing.push(f.src); return next(); }
+          var name = uniqueName(dir, f.name, taken); taken[name.toLowerCase()] = 1;
+          progress && progress({ done: copied.length, total: plan.files.length, bytes: bytes, totalBytes: plan.bytes, name: name });
+          return copyOne(f.src, path.join(dir, name), function (n) {
+            bytes += n; progress && progress({ done: copied.length, total: plan.files.length, bytes: bytes, totalBytes: plan.bytes, name: name });
+          }, isCancelled).then(function () { copied.push(name); return next(); }, function (e) {
+            var nospace = e && (e.code === "ENOSPC" || e.code === "NOSPACE");
+            if (e && e.code === "CANCELLED") return { ok: false, cancelled: true, copied: copied, error: "Cancelled." };
+            return { ok: false, copied: copied, code: nospace ? "NOSPACE" : (e && e.code), error: nospace ? "The drive is full. Copied " + copied.length + " of " + plan.files.length + "; the unfinished file was removed." : "Could not copy “" + f.name + "”: " + (e && e.message) };
+          });
+        }
+        return next();
+      });
+    }
+    function mb(n) { return n >= 1e9 ? (n / 1e9).toFixed(1) + " GB" : Math.max(0.1, n / 1e6).toFixed(1) + " MB"; }
+
+    // ---- delete with undo ----------------------------------------------------------------------
+    var trashRoot = path.join(root, ".trash");
+    function trash(type, folder, name) {
+      readOnly(folder);
+      var src = name ? path.join(typeDir(type), folder, name) : path.join(typeDir(type), folder);
+      if (!(name ? isFile(src) : isDir(src))) throw err("MISSING", "“" + (name || folder) + "” is not there any more.");
+      var token = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+      var tdir = path.join(trashRoot, token);
+      fs.mkdirSync(tdir, { recursive: true });
+      fs.writeFileSync(path.join(tdir, "info.json"), JSON.stringify({ type: type, folder: folder, name: name || null, state: readState() }), "utf8");
+      fs.renameSync(src, path.join(tdir, "item"));
+      dropKeys(key(type, folder, name));
+      return token;
+    }
+    function undo(token) {
+      var tdir = path.join(trashRoot, token), info;
+      try { info = JSON.parse(fs.readFileSync(path.join(tdir, "info.json"), "utf8")); } catch (e) { throw err("GONE", "It is already in the Recycle Bin."); }
+      var parent = info.name ? path.join(typeDir(info.type), info.folder) : typeDir(info.type);
+      fs.mkdirSync(parent, { recursive: true });
+      var n = uniqueName(parent, info.name || info.folder);
+      fs.renameSync(path.join(tdir, "item"), path.join(parent, n));
+      var s = readState(), old = info.state || { favorites: [], used: {} };
+      var orig = key(info.type, info.folder, info.name).toLowerCase(), now = info.name ? key(info.type, info.folder, n) : key(info.type, n);
+      var hit = function (k) { var kl = k.toLowerCase(); return kl === orig || kl.indexOf(orig + "/") === 0; };
+      old.favorites.forEach(function (k) { if (hit(k)) s.favorites.push(now + k.slice(orig.length)); });
+      Object.keys(old.used).forEach(function (k) { if (hit(k)) s.used[now + k.slice(orig.length)] = old.used[k]; });
+      writeState(s);
+      rmrf(tdir);
+      return n;
+    }
+    function rmrf(p) { try { fs.rmSync ? fs.rmSync(p, { recursive: true, force: true }) : fs.rmdirSync(p, { recursive: true }); } catch (e) {} }
+    // Sends a trash entry to the Recycle Bin. Resolves true when it is gone from the library.
+    function finalize(token) {
+      var tdir = path.join(trashRoot, token);
+      if (!isDir(tdir)) return Promise.resolve(true);
+      var item = path.join(tdir, "item");
+      var go = isDir(item) || isFile(item) ? Promise.resolve(d.recycle(item, isDir(item))) : Promise.resolve(true);
+      return go.then(function (ok) { if (ok) rmrf(tdir); return !!ok; }, function () { return false; });
+    }
+    function finalizeAll() {
+      var list; try { list = fs.readdirSync(trashRoot); } catch (e) { return Promise.resolve(0); }
+      return list.reduce(function (p, t) { return p.then(function (n) { return finalize(t).then(function (ok) { return n + (ok ? 1 : 0); }); }); }, Promise.resolve(0));
+    }
+
+    // ---- small cache (waveforms, video thumbnails) --------------------------------------------
+    function cacheKey(f) { return (d.crypto || require("crypto")).createHash("sha1").update(f.path.toLowerCase() + "|" + f.size + "|" + Math.round(f.mtime)).digest("hex"); }
+    function cacheGet(f, ext) { try { return fs.readFileSync(path.join(cacheDir, cacheKey(f) + ext), ext === ".json" ? "utf8" : null); } catch (e) { return null; } }
+    function cachePut(f, ext, data) { try { fs.mkdirSync(cacheDir, { recursive: true }); fs.writeFileSync(path.join(cacheDir, cacheKey(f) + ext), data); return true; } catch (e) { return false; } }
+
+    return {
+      root: root, TYPES: TYPES, ensure: ensure, allowed: allowed, folders: folders, files: files, allFiles: allFiles,
+      createFolder: createFolder, renameFolder: renameFolder, renameFile: renameFile, checkName: checkName, uniqueName: uniqueName,
+      planImport: planImport, importFiles: importFiles, mb: mb,
+      trash: trash, undo: undo, finalize: finalize, finalizeAll: finalizeAll,
+      isFavorite: isFavorite, setFavorite: setFavorite, favorites: favorites, markUsed: markUsed, usedBy: usedBy,
+      cacheGet: cacheGet, cachePut: cachePut,
+      isBuiltIn: isBuiltIn, label: label, keepCopy: keepCopy, seedSounds: seedSounds
+    };
+  }
+
+  // Windows helpers (PowerShell, hidden window). Paths go through environment variables, so any name works.
+  function winHelpers(cp, env) {
+    function ps(script, extraEnv) {
+      return new Promise(function (resolve) {
+        var e = {}; for (var k in env) e[k] = env[k]; for (k in extraEnv) e[k] = extraEnv[k];
+        cp.execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+          { env: e, windowsHide: true, timeout: 60000 }, function (er, out) { resolve(er ? null : String(out).trim()); });
+      });
+    }
+    return {
+      freeSpace: function (p) {
+        return ps("[IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:M6_P)).AvailableFreeSpace", { M6_P: p })
+          .then(function (o) { var n = Number(o); return o && isFinite(n) ? n : null; });
+      },
+      // Microsoft.VisualBasic.FileIO.FileSystem: documented .NET API that sends to the Recycle Bin.
+      recycle: function (p, isDir) {
+        return ps("Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::" + (isDir ? "DeleteDirectory" : "DeleteFile") +
+          "($env:M6_P, 'OnlyErrorDialogs', 'SendToRecycleBin'); 'ok'", { M6_P: p }).then(function (o) { return o === "ok"; });
+      },
+      reveal: function (p) { try { cp.spawn("explorer.exe", ["/select,", p], { detached: true, stdio: "ignore" }).unref(); } catch (e) {} }
+    };
+  }
+
+  return { createLibrary: createLibrary, winHelpers: winHelpers, TYPES: TYPES };
+});

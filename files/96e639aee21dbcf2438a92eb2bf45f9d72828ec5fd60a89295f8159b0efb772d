@@ -1,0 +1,771 @@
+/* M6 Vortex - Library tab (sounds and overlays kept outside Premiere).
+ * Files: js/medialib_core.js (disk), jsx/medialib.jsx (project + timeline, documented DOM only).
+ * Outside CEP a test page can set window.M6LibApi to a stand-in with the same methods.
+ */
+(function (global) {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var B = global.M6Bridge || {};
+  var api = null;
+  var S = { type: "sounds", folder: null, fav: false, q: "", fq: "", busy: false };
+  var LABEL = { sounds: { all: "All sounds", one: "sound", many: "sounds", ext: "wav, mp3, aif, m4a" },
+                overlays: { all: "All overlays", one: "overlay", many: "overlays", ext: "mp4, mov, png, jpg" } };
+  var started = false;
+
+  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); }
+  function plural(n, w1, wn) { return n + " " + (n === 1 ? w1 : wn); }
+  function baseName(n) { var i = n.lastIndexOf("."); return i > 0 ? n.slice(0, i) : n; }
+  function extOf(n) { var i = n.lastIndexOf("."); return i > 0 ? n.slice(i + 1).toLowerCase() : ""; }
+  function isMovie(n) { return /^(mp4|mov)$/.test(extOf(n)); }
+  function fmtDur(s) { if (!(s > 0)) return ""; var m = Math.floor(s / 60), r = s - m * 60; return m + ":" + (r < 10 ? "0" : "") + r.toFixed(1); }
+  var toastTimer = null;
+  function toast(ok, text) {
+    var t = $("toast"); if (!t) return;
+    t.className = "toast " + (ok ? "ok" : "err"); t.textContent = text; t.hidden = false;
+    clearTimeout(toastTimer); toastTimer = setTimeout(function () { t.hidden = true; }, 5000);
+  }
+  function log(level, m) { try { B.log && B.log(level, "[library] " + m); } catch (e) {} }
+
+  // ---- the real thing (CEP + Node) ------------------------------------------------------------
+  function realApi() {
+    var req = global.require, fs = req("fs"), path = req("path"), cp = req("child_process"), crypto = req("crypto");
+    function builtInDir() {   // <panel>/sounds: the sounds that ship with M6 Vortex (updates can replace them)
+      try { return path.join(new global.CSInterface().getSystemPath(global.SystemPath.EXTENSION).replace(/\//g, "\\"), "sounds"); }
+      catch (e) { return null; }
+    }
+    var env = global.process.env;
+    var docs = null;
+    try { docs = new global.CSInterface().getSystemPath(global.SystemPath.MY_DOCUMENTS); } catch (e) {}
+    if (!docs) docs = path.join(env.USERPROFILE || "C:\\", "Documents");
+    var win = global.M6LibCore.winHelpers(cp, env);
+    var core = global.M6LibCore.createLibrary({ fs: fs, path: path, crypto: crypto,
+      root: path.join(docs.replace(/\//g, "\\"), "M6 Vortex Library"),
+      stateFile: path.join(env.APPDATA, "M6Vortex", "library.json"),
+      cacheDir: path.join(env.LOCALAPPDATA, "M6Vortex", "library_cache"),
+      freeSpace: win.freeSpace, recycle: win.recycle });
+    var a = Object.create(core);
+    a.soundsDir = builtInDir;
+    a.fileUrl = function (p) { return "file:///" + p.replace(/\\/g, "/").split("/").map(function (s, i) { return i === 0 ? s : encodeURIComponent(s); }).join("/"); };
+    a.readBytes = function (p) { return new Promise(function (res, rej) { fs.readFile(p, function (e, b) { e ? rej(e) : res(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)); }); }); };
+    a.reveal = win.reveal;
+    function dialog(multi, dir, title, types) {
+      return new Promise(function (res) {
+        try { var r = global.cep.fs.showOpenDialogEx(multi, dir, title, null, types); res(r && !r.err && r.data ? r.data : []); }
+        catch (e) { res([]); }
+      });
+    }
+    a.pickFiles = function (type) { return dialog(true, false, "Add " + LABEL[type].many, core.TYPES[type].ext.map(function (x) { return x.slice(1); })); };
+    a.pickFolder = function () { return dialog(false, true, "Add a folder", null).then(function (l) { return l[0] || null; }); };
+    a.writeBlob = function (type, folder, name, buf) {
+      var dir = path.join(core.root, core.TYPES[type].dir, folder), n = core.uniqueName(dir, name);
+      fs.writeFileSync(path.join(dir, n), Buffer.from(buf), { flag: "wx" }); return n;
+    };
+    var libLoaded = null;
+    a.add = function (type, f) {
+      if (!B.hasCEP) return Promise.resolve({ ok: false, error: "Add works inside Premiere." });
+      if (!libLoaded) {
+        var rootDir = new global.CSInterface().getSystemPath(global.SystemPath.EXTENSION).replace(/\\/g, "/");
+        libLoaded = B.evalRaw("$._M6V_.loadLib(" + JSON.stringify(rootDir) + ")").then(function (r) { if (!r.ok) libLoaded = null; return r; });
+      }
+      return libLoaded.then(function (r) {
+        if (!r.ok) return r;
+        var p = f.path;
+        if (f.builtIn) {   // the project gets its own copy in Documents, so it keeps working after an update
+          try { p = core.keepCopy(f); } catch (e) { return { ok: false, error: "Could not copy the sound to Documents: " + e.message }; }
+        }
+        return B.evalRaw("$._M6V_.libAdd(" + JSON.stringify(p) + "," + JSON.stringify(type === "sounds" ? "sound" : "overlay") + "," + (isMovie(f.name) ? "true" : "false") + ")");
+      });
+    };
+    return a;
+  }
+
+  // ---- data ---------------------------------------------------------------------------------
+  var folderCache = null;
+  function folders() { if (!folderCache) { try { folderCache = api.folders(S.type); } catch (e) { folderCache = []; toast(false, e.message); } } return folderCache; }
+  function dirty() { folderCache = null; }
+  function total() { return folders().reduce(function (n, f) { return n + f.count; }, 0); }
+  function folderMatch(f) { return !S.fq || lbl(f.name).toLowerCase().indexOf(S.fq.toLowerCase()) >= 0; }
+  function lbl(folder) { return String(folder || "").charAt(0) === "@" ? folder.slice(1) : folder; }   // "@M6 Sounds" = built in
+  function isBI(folder) { return String(folder || "").charAt(0) === "@"; }
+  var M6TAG = "<span class='ml-tag'>M6</span>";
+
+  // ---- render -------------------------------------------------------------------------------
+  var IC = {
+    folder: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+    all: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>',
+    star: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"/></svg>',
+    wave: '<svg viewBox="0 0 48 24" aria-hidden="true"><path d="M2 12h3M7 8v8M11 4v16M15 9v6M19 6v12M23 2v20M27 7v10M31 10v4M35 5v14M39 8v8M43 11v2M46 12h1"/></svg>',
+    more: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>'
+  };
+
+  function renderSide() {
+    Array.prototype.forEach.call(document.querySelectorAll("#mlKind button"), function (b) {
+      var on = b.getAttribute("data-k") === S.type; b.classList.toggle("on", on); b.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+    var fl = folders(), all = !S.folder && !S.fav && !S.q;
+    var h = "<div class='ml-fl all" + (all ? " on" : "") + "' tabindex='0' data-go='all'>" + IC.all + "<span class='t'>" + LABEL[S.type].all + "</span><span class='n'>" + total() + "</span></div>";
+    var favN = api.favorites(S.type).length;
+    h += "<div class='ml-fl ml-favrow" + (S.fav ? " on" : "") + "' tabindex='0' data-go='fav'>" + IC.star + "<span class='t'>Favorites</span><span class='n'>" + favN + "</span></div>";
+    var bi = fl.filter(function (f) { return f.builtIn && folderMatch(f); });
+    bi.forEach(function (f) {
+      h += "<div class='ml-fl ml-bi" + (S.folder === f.name ? " on" : "") + "' tabindex='0' data-folder='" + esc(f.name) + "' title='" + esc(lbl(f.name)) + " (built in)'>" + IC.folder +
+           "<span class='t'>" + esc(lbl(f.name)) + "</span>" + M6TAG + "<span class='n'>" + f.count + "</span></div>";
+    });
+    h += "<div class='ml-sep'></div><div class='ml-fhead'>Your folders</div>";
+    var shown = fl.filter(function (f) { return !f.builtIn && folderMatch(f); });
+    fl = fl.filter(function (f) { return !f.builtIn; });
+    shown.forEach(function (f) {
+      h += "<div class='ml-fl" + (S.folder === f.name ? " on" : "") + "' tabindex='0' data-folder='" + esc(f.name) + "' data-menu='folder' title='" + esc(f.name) + "'>" + IC.folder +
+           "<span class='t'>" + esc(f.name) + "</span><span class='n'>" + f.count + "</span></div>";
+    });
+    if (!fl.length) h += "<p class='ml-none'>No folders yet. Press + to make one.</p>";
+    else if (!shown.length) h += "<p class='ml-none'>No folder matches “" + esc(S.fq) + "”.</p>";
+    $("mlFlist").innerHTML = h;
+  }
+
+  function header(title, sub, back) {
+    $("mlTitle").textContent = title; $("mlSub").textContent = sub;
+    $("mlBack").hidden = !back; $("mlBack").textContent = "← " + (back || "");
+    $("mlQ").placeholder = "Search all " + LABEL[S.type].many;
+  }
+
+  function render() {
+    if (!api) return;
+    renderSide();
+    stopAudio();
+    var body = $("mlBody"), fl = folders();
+    if (S.q) {
+      var q = S.q.toLowerCase();
+      var hits = api.allFiles(S.type).filter(function (f) { return (f.name + " " + f.folder).toLowerCase().indexOf(q) >= 0; });
+      header("Search", plural(hits.length, LABEL[S.type].one, LABEL[S.type].many) + " for “" + S.q + "” in all folders", "Clear search");
+      body.innerHTML = hits.length ? filesHtml(hits, true) : "<p class='ml-empty'>Nothing matches “" + esc(S.q) + "”.</p>";
+    } else if (S.fav) {
+      var favs = api.favorites(S.type);
+      header("Favorites", plural(favs.length, LABEL[S.type].one, LABEL[S.type].many), LABEL[S.type].all);
+      body.innerHTML = favs.length ? filesHtml(favs, true) : "<p class='ml-empty'>Press the star on a " + LABEL[S.type].one + " to keep it here.</p>";
+    } else if (S.folder) {
+      var list;
+      try { list = api.files(S.type, S.folder); }
+      catch (e) { toast(false, e.message); S.folder = null; dirty(); render(); return; }
+      header(lbl(S.folder), plural(list.length, LABEL[S.type].one, LABEL[S.type].many) + (isBI(S.folder) ? " · built into M6 Vortex" : ""), LABEL[S.type].all);
+      body.innerHTML = list.length ? filesHtml(list, false)
+        : "<div class='ml-empty'>This folder is empty. Press <b>+ Add files</b> or drop " + LABEL[S.type].many + " here.</div>";
+    } else {
+      header(LABEL[S.type].all, "From " + plural(fl.length, "folder", "folders") + " · " + plural(total(), "file", "files"), null);
+      var shown = fl.filter(folderMatch);
+      body.innerHTML = "<div class='ml-cards'>" + shown.map(folderCardHtml).join("") +
+        "<button class='ml-card ml-newcard' id='mlNewCard'><span class='plus'>+</span><span class='nm'>New folder</span></button></div>";
+      shown.forEach(function (f) { if (S.type === "overlays" && f.count) coverFor(f); });
+    }
+    observe();
+  }
+
+  function folderCardHtml(f) {
+    var inner = S.type === "sounds" ? "<div class='ml-ico'>" + IC.wave + "</div>" : "<div class='ml-cover' data-cover='" + esc(f.name) + "'></div>";
+    if (f.builtIn) return "<div class='ml-card ml-bi " + S.type + "' tabindex='0' data-folder='" + esc(f.name) + "'>" + inner + M6TAG +
+      "<div class='nm'>" + esc(lbl(f.name)) + "</div><div class='ct'>" + plural(f.count, LABEL[S.type].one, LABEL[S.type].many) + " · built in</div></div>";
+    return "<div class='ml-card " + S.type + "' tabindex='0' data-folder='" + esc(f.name) + "' data-menu='folder'>" + inner +
+      "<div class='nm'>" + esc(f.name) + "</div><div class='ct'>" + plural(f.count, LABEL[S.type].one, LABEL[S.type].many) + "</div>" +
+      "<button class='ml-more' data-more='1' aria-label='More for " + esc(f.name) + "'>" + IC.more + "</button></div>";
+  }
+
+  var shownFiles = [];
+  function filesHtml(list, showFolder) {
+    shownFiles = list;
+    if (S.type === "sounds") {
+      return "<div class='ml-rows'>" + list.map(function (f, i) {
+        var fav = api.isFavorite("sounds", f.folder, f.name);
+        return "<div class='ml-snd' tabindex='0' data-i='" + i + "'" + (f.builtIn ? "" : " data-menu='file'") + ">" +
+          "<button class='ml-play' data-act='play' aria-label='Play " + esc(f.name) + "'>&#9654;</button>" +
+          "<div class='ml-nm'><div class='a' title='" + esc(f.name) + "'>" + esc(baseName(f.name)) + "</div><div class='b'>" + esc(showFolder ? lbl(f.folder) + " · " + extOf(f.name) : extOf(f.name)) + "</div></div>" +
+          "<canvas class='ml-wave' data-wave='" + i + "' height='44'></canvas>" +
+          "<div class='ml-dur' data-dur='" + i + "'></div>" +
+          "<button class='ml-star" + (fav ? " on" : "") + "' data-act='star' aria-label='Favorite' aria-pressed='" + fav + "'>" + IC.star + "</button>" +
+          "<button class='btn primary ml-add' data-act='add'>Add</button>" +
+          (f.builtIn ? "<span class='ml-tag ml-tagrow' title='Built into M6 Vortex'>M6</span></div>" :
+          "<button class='ml-more' data-more='1' aria-label='More for " + esc(f.name) + "'>" + IC.more + "</button></div>");
+      }).join("") + "</div>";
+    }
+    return "<div class='ml-ovl'>" + list.map(function (f, i) {
+      var fav = api.isFavorite("overlays", f.folder, f.name);
+      return "<div class='ml-ov' tabindex='0' data-i='" + i + "' data-menu='file'>" +
+        "<div class='ml-pic' data-pic='" + i + "'></div>" +
+        "<span class='ml-badge'>" + esc(extOf(f.name)) + "</span>" +
+        "<div class='ml-ovtxt'><div class='a' title='" + esc(f.name) + "'>" + esc(baseName(f.name)) + "</div><div class='b' data-meta='" + i + "'>" + esc(showFolder ? f.folder : "") + "</div></div>" +
+        "<button class='ml-star" + (fav ? " on" : "") + "' data-act='star' aria-label='Favorite' aria-pressed='" + fav + "'>" + IC.star + "</button>" +
+        "<button class='btn primary ml-add' data-act='add'>Add</button>" +
+        "<button class='ml-more' data-more='1' aria-label='More for " + esc(f.name) + "'>" + IC.more + "</button></div>";
+    }).join("") + "</div>";
+  }
+
+  // ---- lazy previews: one job at a time, only for what is on screen ----------------------------
+  var queue = [], working = false, io = null, actx = null;
+  function observe() {
+    if (io) io.disconnect();
+    queue = [];
+    if (!("IntersectionObserver" in global)) { Array.prototype.forEach.call(document.querySelectorAll("[data-wave],[data-pic]"), enqueue); return; }
+    io = new IntersectionObserver(function (ents) {
+      ents.forEach(function (e) { if (e.isIntersecting) { io.unobserve(e.target); enqueue(e.target); } });
+    }, { root: $("mlBody"), rootMargin: "200px" });
+    Array.prototype.forEach.call(document.querySelectorAll("#mlBody [data-wave], #mlBody [data-pic]"), function (el) { io.observe(el); });
+  }
+  function enqueue(el) { queue.push(el); pump(); }
+  function pump() {
+    if (working || !queue.length) return;
+    var el = queue.shift();
+    if (!document.body.contains(el)) { pump(); return; }
+    working = true;
+    var done = function () { working = false; setTimeout(pump, 0); };
+    try { (el.hasAttribute("data-wave") ? doWave(el) : doPic(el)).then(done, done); } catch (e) { done(); }
+  }
+  var BIG = 150 * 1024 * 1024;
+  function doWave(cv) {
+    var f = shownFiles[+cv.getAttribute("data-wave")]; if (!f) return Promise.resolve();
+    var durEl = document.querySelector("[data-dur='" + cv.getAttribute("data-wave") + "']");
+    var c = api.cacheGet(f, ".json");
+    if (c) { try { var d = JSON.parse(c); drawWave(cv, d.peaks, 0); if (durEl) durEl.textContent = fmtDur(d.dur); return Promise.resolve(); } catch (e) {} }
+    if (f.size > BIG) { drawWave(cv, null, 0); if (durEl) durEl.textContent = "long"; return Promise.resolve(); }
+    actx = actx || new (global.AudioContext || global.webkitAudioContext)();
+    return api.readBytes(f.path).then(function (buf) {
+      return new Promise(function (res, rej) { actx.decodeAudioData(buf, res, rej); });
+    }).then(function (ab) {
+      var n = 140, peaks = [], ch = [ab.getChannelData(0)]; if (ab.numberOfChannels > 1) ch.push(ab.getChannelData(1));
+      var step = Math.max(1, Math.floor(ab.length / n));
+      for (var i = 0; i < n; i++) {
+        var m = 0, s = i * step, e = Math.min(ab.length, s + step), inc = Math.max(1, Math.floor(step / 400));
+        for (var k = 0; k < ch.length; k++) for (var j = s; j < e; j += inc) { var v = Math.abs(ch[k][j]); if (v > m) m = v; }
+        peaks.push(Math.round(Math.min(1, m) * 100) / 100);
+      }
+      api.cachePut(f, ".json", JSON.stringify({ peaks: peaks, dur: ab.duration }));
+      drawWave(cv, peaks, 0); if (durEl) durEl.textContent = fmtDur(ab.duration);
+    }, function () {
+      cv.title = "No preview for this format. Add still works.";
+      cv.classList.add("nopreview"); drawWave(cv, null, 0);
+      if (durEl) durEl.textContent = "";
+    });
+  }
+  function drawWave(cv, peaks, played) {
+    var w = cv.clientWidth || 200, h = 44, r = global.devicePixelRatio || 1;
+    cv.width = Math.round(w * r); cv.height = Math.round(h * r);
+    var g = cv.getContext("2d"); g.setTransform(r, 0, 0, r, 0, 0); g.clearRect(0, 0, w, h);
+    if (!peaks) {
+      g.fillStyle = "#3a2b2d"; g.fillRect(0, h / 2 - 1, w, 2); cv._peaks = null;
+      if (cv.classList.contains("nopreview")) { g.fillStyle = "#8d7f80"; g.font = "11px " + getComputedStyle(cv).fontFamily; g.textBaseline = "middle"; var tx = "No preview for this format"; var tw = g.measureText(tx).width + 12; g.fillStyle = "#141112"; g.fillRect((w - tw) / 2, h / 2 - 9, tw, 18); g.fillStyle = "#8d7f80"; g.fillText(tx, (w - tw) / 2 + 6, h / 2); }
+      return;
+    }
+    cv._peaks = peaks;
+    var n = peaks.length, bw = w / n;
+    for (var i = 0; i < n; i++) {
+      var a = Math.max(2, peaks[i] * (h - 6));
+      g.fillStyle = i / n < played ? "#ff4d60" : "#93303d";
+      g.fillRect(i * bw, (h - a) / 2, Math.max(1, bw - 1), a);
+    }
+  }
+  function doPic(box) {
+    var f = shownFiles[+box.getAttribute("data-pic")]; if (!f) return Promise.resolve();
+    return thumbFor(f).then(function (t) {
+      if (t.url) { box.style.backgroundImage = "url(\"" + t.url + "\")"; box.classList.add("has"); }
+      else { box.classList.add("nopreview"); box.innerHTML = "<span>No preview<br><small>" + esc(extOf(f.name).toUpperCase()) + " codec</small></span>"; box.title = "The panel can't show this file. Add still works."; }
+      var m = document.querySelector("[data-meta='" + box.getAttribute("data-pic") + "']");
+      if (m && t.info) m.textContent = (m.textContent ? m.textContent + " · " : "") + t.info;
+      if (t.movie) box.setAttribute("data-movie", "1");
+    });
+  }
+  function resLabel(w, h) { var m = Math.max(w, h); return m >= 3800 ? "4K" : m >= 2500 ? "2.7K" : m >= 1900 ? "HD" : m >= 1200 ? "720p" : w + "×" + h; }
+  // {url, info, movie}. Movies: a frame is grabbed once and kept in the cache.
+  function thumbFor(f) {
+    if (!isMovie(f.name)) {
+      return new Promise(function (res) {
+        var url = api.fileUrl(f.path), im = new Image();
+        im.onload = function () { res({ url: url, info: resLabel(im.naturalWidth, im.naturalHeight) + " · still" }); };
+        im.onerror = function () { res({ url: null }); };
+        im.src = url;
+      });
+    }
+    var meta = api.cacheGet(f, ".json"), jpg = api.cacheGet(f, ".jpg");
+    if (meta && jpg) {
+      try { var m = JSON.parse(meta); return Promise.resolve({ url: "data:image/jpeg;base64," + toB64(jpg), info: m.info, movie: m.ok }); } catch (e) {}
+    }
+    if (meta) { try { if (JSON.parse(meta).ok === false) return Promise.resolve({ url: null, movie: false }); } catch (e) {} }
+    return new Promise(function (res) {
+      var v = document.createElement("video"), done = false;
+      v.muted = true; v.preload = "auto"; v.src = api.fileUrl(f.path);
+      var finish = function (out) { if (done) return; done = true; clearTimeout(tm); try { v.removeAttribute("src"); v.load(); } catch (e) {} res(out); };
+      var fail = function () { api.cachePut(f, ".json", JSON.stringify({ ok: false })); finish({ url: null, movie: false }); };
+      var tm = setTimeout(fail, 10000);
+      v.onerror = fail;
+      v.onloadedmetadata = function () { try { v.currentTime = Math.min(1, (v.duration || 2) * 0.25); } catch (e) { fail(); } };
+      v.onseeked = function () {
+        try {
+          if (!v.videoWidth) { fail(); return; }
+          var w = 320, h = Math.round(320 * v.videoHeight / v.videoWidth), c = document.createElement("canvas");
+          c.width = w; c.height = h; c.getContext("2d").drawImage(v, 0, 0, w, h);
+          var url = c.toDataURL("image/jpeg", 0.78), info = resLabel(v.videoWidth, v.videoHeight) + " · " + fmtDur(v.duration);
+          api.cachePut(f, ".jpg", fromB64(url.split(",")[1]));
+          api.cachePut(f, ".json", JSON.stringify({ ok: true, info: info }));
+          finish({ url: url, info: info, movie: true });
+        } catch (e) { fail(); }
+      };
+    });
+  }
+  function toB64(buf) {
+    if (typeof buf === "string") return buf;
+    if (global.Buffer && buf instanceof global.Buffer) return buf.toString("base64");
+    var s = "", a = new Uint8Array(buf); for (var i = 0; i < a.length; i++) s += String.fromCharCode(a[i]); return btoa(s);
+  }
+  function fromB64(b) { if (global.Buffer) return global.Buffer.from(b, "base64"); return b; }
+  var coverDone = {};
+  function coverFor(folder) {
+    var el = document.querySelector("[data-cover='" + cssEsc(folder.name) + "']"); if (!el) return;
+    var k = S.type + "/" + folder.name;
+    if (coverDone[k]) { el.style.backgroundImage = coverDone[k]; return; }
+    var list; try { list = api.files(S.type, folder.name); } catch (e) { return; }
+    var f = list.filter(function (x) { return isMovie(x.name); })[0] || list[0]; if (!f) return;   // a movie frame says more than a still
+    enqueueJob(function () {
+      return thumbFor(f).then(function (t) {
+        if (!t.url) return;
+        coverDone[k] = "url(\"" + t.url + "\")";
+        var e2 = document.querySelector("[data-cover='" + cssEsc(folder.name) + "']"); if (e2) e2.style.backgroundImage = coverDone[k];
+      });
+    });
+  }
+  function enqueueJob(fn) { var fake = document.createElement("i"); fake._job = fn; queue.push(fake); pumpJobs(); }
+  function pumpJobs() {
+    if (working || !queue.length) return;
+    var el = queue[0];
+    if (!el._job) { pump(); return; }
+    queue.shift(); working = true;
+    var done = function () { working = false; setTimeout(function () { queue.length && (queue[0]._job ? pumpJobs() : pump()); }, 0); };
+    el._job().then(done, done);
+  }
+  function cssEsc(s) { return String(s).replace(/["\\]/g, "\\$&"); }
+
+  // ---- sound playback ---------------------------------------------------------------------
+  var audio = null, playingRow = null;
+  function stopAudio() {
+    if (audio) { try { audio.pause(); } catch (e) {} }
+    if (playingRow) { var b = playingRow.querySelector(".ml-play"); if (b) { b.innerHTML = "&#9654;"; b.classList.remove("on"); } var cv = playingRow.querySelector("canvas"); if (cv && cv._peaks) drawWave(cv, cv._peaks, 0); }
+    playingRow = null;
+  }
+  function togglePlay(row, f) {
+    if (playingRow === row) { stopAudio(); return; }
+    stopAudio();
+    if (!audio) {
+      audio = new Audio();
+      audio.addEventListener("timeupdate", function () {
+        if (!playingRow || !audio.duration) return;
+        var cv = playingRow.querySelector("canvas"); if (cv && cv._peaks) drawWave(cv, cv._peaks, audio.currentTime / audio.duration);
+      });
+      audio.addEventListener("ended", stopAudio);
+      audio.addEventListener("error", function () { if (playingRow) { stopAudio(); toast(false, "The panel can't play this format. Add still works."); } });
+    }
+    playingRow = row;
+    var b = row.querySelector(".ml-play"); b.innerHTML = "&#10074;&#10074;"; b.classList.add("on");
+    audio.src = api.fileUrl(f.path);
+    var p = audio.play(); if (p && p.catch) p.catch(function () {});
+  }
+
+  // ---- add to Premiere ----------------------------------------------------------------------
+  function addToPremiere(f, btn) {
+    if (btn) btn.disabled = true;
+    toast(true, "Adding " + baseName(f.name) + "…");
+    api.add(S.type, f).then(function (r) {
+      if (btn) btn.disabled = false;
+      if (r && (r.ok || r.imported || r.noTrack) && r.project) api.markUsed(S.type, f.folder, f.name, r.project);
+      if (r && r.ok) toast(true, baseName(f.name) + " is on " + r.track + " at the playhead (bin “M6 Library”).");
+      else toast(false, (r && r.error) || "Could not add it.");
+      log(r && r.ok ? "INFO" : "WARN", "add " + f.path + " -> " + JSON.stringify(r));
+    });
+  }
+
+  // ---- menu, dialogs -----------------------------------------------------------------------
+  var menuFor = null, lastFocus = null, usingKeys = false;
+  // Focus goes back to where it was only for keyboard users; after a click the panel lets go of the
+  // focus (see main.js), so Premiere keeps its keys (space, Ctrl+Z).
+  function giveBack() {
+    if (usingKeys && lastFocus && lastFocus.focus && document.body.contains(lastFocus)) lastFocus.focus();
+    else { var a = document.activeElement; if (a && a !== document.body && a.blur) a.blur(); }
+  }
+  function targetOf(el) {
+    var host = el.closest("[data-menu]"); if (!host) return null;
+    if (host.getAttribute("data-menu") === "folder") return { kind: "folder", name: host.getAttribute("data-folder"), el: host };
+    var f = shownFiles[+host.getAttribute("data-i")]; return f ? { kind: "file", file: f, el: host } : null;
+  }
+  function openMenu(t, x, y) {
+    closeMenu();
+    if (t.kind === "folder" ? isBI(t.name) : t.file.builtIn) return;
+    menuFor = t; lastFocus = t.el || document.activeElement;
+    var m = $("mlMenu");
+    m.innerHTML = "<button role='menuitem' data-m='rename'>Rename</button><button role='menuitem' data-m='reveal'>Show in Explorer</button><div class='ml-msep'></div><button role='menuitem' class='danger' data-m='delete'>Delete</button>";
+    m.hidden = false;
+    var r = m.getBoundingClientRect(), W = global.innerWidth, H = global.innerHeight;
+    m.style.left = Math.max(4, Math.min(x, W - r.width - 4)) + "px";
+    m.style.top = Math.max(4, Math.min(y, H - r.height - 4)) + "px";
+    m.querySelector("button").focus();
+  }
+  function closeMenu(keepFocus) { var m = $("mlMenu"); if (m && !m.hidden) { m.hidden = true; menuFor = null; if (!keepFocus) giveBack(); } }
+  function menuAction(a) {
+    var t = menuFor; closeMenu(true); if (!t) return;
+    if (a === "rename") askRename(t);
+    else if (a === "delete") askDelete(t);
+    else if (a === "reveal" && api.reveal) {
+      api.reveal(t.kind === "folder" ? folders().filter(function (f) { return f.name === t.name; })[0].path : t.file.path);
+    }
+  }
+
+  var dlgClose = null;
+  function dialog(html, onKey) {
+    var d = $("mlDlg"), w = $("mlDlgWrap");
+    if (document.activeElement && !document.activeElement.closest("#mlMenu")) lastFocus = document.activeElement;
+    d.innerHTML = html; w.hidden = false;
+    dlgClose = function () { w.hidden = true; d.innerHTML = ""; dlgClose = null; giveBack(); };
+    d.onkeydown = onKey || null;
+    return d;
+  }
+  function usedWarning(u, isFolder) {
+    if (!u.files) return "";
+    return "<div class='ml-warn'>" + (!isFolder ? "This file was" : u.files === 1 ? "1 file in it was" : u.files + " files in it were") + " added to " +
+      (u.projects.length === 1 ? "the project “" + esc(u.projects[0]) + "”" : u.projects.length + " projects (" + esc(u.projects.slice(0, 3).join(", ")) + (u.projects.length > 3 ? ", …" : "") + ")") +
+      ". The project uses the library's copy, so " + (u.files === 1 ? "that clip goes" : "those clips go") + " offline.</div>";
+  }
+  function askDelete(t) {
+    if (t.kind === "folder" ? isBI(t.name) : t.file.builtIn) { toast(false, "M6 sounds are built in and can't be deleted."); return; }
+    var folder = t.kind === "folder", name = folder ? t.name : t.file.name;
+    var n = folder ? ((folders().filter(function (f) { return f.name === t.name; })[0] || {}).count || 0) : 0;
+    var u = folder ? api.usedBy(S.type, t.name) : api.usedBy(S.type, t.file.folder, t.file.name);
+    var d = dialog("<h3 id='mlDlgT'>Delete " + (folder ? "folder" : LABEL[S.type].one) + " “" + esc(folder ? name : baseName(name)) + "”?</h3>" +
+      "<p>" + (folder ? (n ? "It has " + plural(n, LABEL[S.type].one, LABEL[S.type].many) + ". " : "It is empty. ") : "") +
+      "The library's copy goes to the Recycle Bin. Your original files are not touched.</p>" + usedWarning(u, folder) +
+      "<div class='ml-dbtn'><button class='btn' data-d='cancel'>Cancel</button><button class='btn danger' data-d='ok'>Delete</button></div>");
+    d.setAttribute("aria-labelledby", "mlDlgT");
+    d.querySelector("[data-d='cancel']").onclick = dlgClose;
+    d.querySelector("[data-d='ok']").onclick = function () {
+      dlgClose();
+      try {
+        var token = folder ? api.trash(S.type, t.name) : api.trash(S.type, t.file.folder, t.file.name);
+        if (folder && S.folder === t.name) S.folder = null;
+        dirty(); render(); showUndo(token, "Deleted “" + (folder ? name : baseName(name)) + "”.");
+        log("INFO", "deleted " + S.type + "/" + (folder ? name : t.file.folder + "/" + name));
+      } catch (e) { toast(false, e.message); dirty(); render(); }
+    };
+    d.querySelector("[data-d='cancel']").focus();
+  }
+  function askRename(t) {
+    var folder = t.kind === "folder", cur = folder ? t.name : baseName(t.file.name);
+    var u = folder ? api.usedBy(S.type, t.name) : api.usedBy(S.type, t.file.folder, t.file.name);
+    var d = dialog("<h3>Rename " + (folder ? "folder" : LABEL[S.type].one) + "</h3>" +
+      "<input class='ml-in' id='mlRen' maxlength='120' value='" + esc(cur) + "'>" + (folder ? "" : "<p class='ml-small'>." + esc(extOf(t.file.name)) + " stays.</p>") +
+      "<p class='ml-err' id='mlRenErr' hidden></p>" + usedWarning(u, folder) +
+      "<div class='ml-dbtn'><button class='btn' data-d='cancel'>Cancel</button><button class='btn primary' data-d='ok'>Rename</button></div>");
+    var inp = d.querySelector("#mlRen");
+    var save = function () {
+      try {
+        var n = folder ? api.renameFolder(S.type, t.name, inp.value) : api.renameFile(S.type, t.file.folder, t.file.name, inp.value);
+        if (folder && S.folder === t.name) S.folder = n;
+        dlgClose(); dirty(); render();
+      } catch (e) { var er = d.querySelector("#mlRenErr"); er.textContent = e.message; er.hidden = false; inp.focus(); }
+    };
+    d.querySelector("[data-d='cancel']").onclick = dlgClose;
+    d.querySelector("[data-d='ok']").onclick = save;
+    inp.onkeydown = function (e) { if (e.key === "Enter") { e.preventDefault(); save(); } };
+    inp.focus(); inp.select();
+  }
+
+  var undoTimer = null, undoToken = null;
+  function showUndo(token, text) {
+    flushUndo();
+    undoToken = token;
+    var u = $("mlUndo"); u.innerHTML = "<span>" + esc(text) + "</span><button class='btn' id='mlUndoBtn'>Undo</button>"; u.hidden = false;
+    $("mlUndoBtn").onclick = function () {
+      clearTimeout(undoTimer); u.hidden = true;
+      var tk = undoToken; undoToken = null;
+      try { var n = api.undo(tk); dirty(); render(); toast(true, "“" + baseName(n) + "” is back."); }
+      catch (e) { toast(false, e.message); }
+    };
+    undoTimer = setTimeout(flushUndo, 8000);
+  }
+  function flushUndo() {
+    clearTimeout(undoTimer); $("mlUndo").hidden = true;
+    if (!undoToken) return;
+    var tk = undoToken; undoToken = null;
+    api.finalize(tk).then(function (ok) { if (!ok) log("WARN", "recycle failed for " + tk + "; retried at next start"); });
+  }
+
+  // ---- new folder (sidebar + card) -----------------------------------------------------------
+  function startNewFolder() {
+    var row = $("mlNewRow"); row.hidden = false;
+    var inp = $("mlNewName"); inp.value = ""; $("mlNewErr").hidden = true; inp.focus();
+  }
+  function endNewFolder() { $("mlNewRow").hidden = true; }
+  function saveNewFolder() {
+    try { var n = api.createFolder(S.type, $("mlNewName").value); endNewFolder(); S.folder = n; S.fav = false; S.q = ""; $("mlQ").value = ""; dirty(); render(); }
+    catch (e) { var er = $("mlNewErr"); er.textContent = e.message; er.hidden = false; $("mlNewName").focus(); }
+  }
+
+  // ---- copying in --------------------------------------------------------------------------
+  var cancelCopy = false;
+  function setBusy(on) {
+    S.busy = on;
+    ["mlAddFiles", "mlAddFolder"].forEach(function (id) { $(id).disabled = on; });
+    $("mlProg").hidden = !on; $("mlDropTxt").hidden = on;
+  }
+  function chooseFolder(title) {
+    return new Promise(function (resolve) {
+      var fl = folders().filter(function (f) { return !f.builtIn; });
+      var d = dialog("<h3>" + esc(title) + "</h3><label class='ml-small'>Folder</label>" +
+        "<select class='ml-in' id='mlPick'>" + fl.map(function (f) { return "<option>" + esc(f.name) + "</option>"; }).join("") + "<option value='\u0000new'>New folder…</option></select>" +
+        "<input class='ml-in' id='mlPickNew' placeholder='New folder name' maxlength='120'" + (fl.length ? " hidden" : "") + ">" +
+        "<p class='ml-err' id='mlPickErr' hidden></p>" +
+        "<div class='ml-dbtn'><button class='btn' data-d='cancel'>Cancel</button><button class='btn primary' data-d='ok'>Copy here</button></div>");
+      var sel = d.querySelector("#mlPick"), nw = d.querySelector("#mlPickNew");
+      if (!fl.length) sel.value = "\u0000new";
+      sel.onchange = function () { nw.hidden = sel.value !== "\u0000new"; if (!nw.hidden) nw.focus(); };
+      d.querySelector("[data-d='cancel']").onclick = function () { dlgClose(); resolve(null); };
+      d.querySelector("[data-d='ok']").onclick = function () {
+        if (sel.value !== "\u0000new") { dlgClose(); resolve(sel.value); return; }
+        try { var n = api.createFolder(S.type, nw.value); dirty(); dlgClose(); resolve(n); }
+        catch (e) { var er = d.querySelector("#mlPickErr"); er.textContent = e.message; er.hidden = false; nw.focus(); }
+      };
+      dlgClose._resolve = resolve;
+      (fl.length ? sel : nw).focus();
+    });
+  }
+  function copyPaths(paths, folder) {
+    var plan = api.planImport(S.type, paths);
+    if (!plan.files.length) {
+      toast(false, plan.skipped.length ? "No " + LABEL[S.type].many + " there (" + LABEL[S.type].ext + ")." : "Nothing to copy.");
+      return Promise.resolve();
+    }
+    setBusy(true); cancelCopy = false;
+    var t0 = Date.now();
+    return api.importFiles(plan, folder, function (p) {
+      var pct = p.totalBytes ? Math.min(100, Math.round(p.bytes * 100 / p.totalBytes)) : 0;
+      $("mlProgBar").style.width = pct + "%";
+      $("mlProgTxt").textContent = "Copying " + Math.min(p.done + 1, p.total) + " of " + p.total + " · " + pct + "% · " + p.name;
+    }, function () { return cancelCopy; }).then(function (r) {
+      setBusy(false); dirty(); S.folder = folder; S.fav = false; render();
+      var extra = (plan.skipped.length ? " Skipped " + plan.skipped.length + " that " + (plan.skipped.length === 1 ? "isn't a " + LABEL[S.type].one : "aren't " + LABEL[S.type].many) + "." : "") +
+                  (plan.missing.length ? " " + plan.missing.length + " could not be read." : "");
+      if (r.ok) toast(true, "Copied " + plural(r.copied.length, LABEL[S.type].one, LABEL[S.type].many) + " into “" + folder + "”." + extra);
+      else toast(false, (r.cancelled ? "Stopped. Copied " + r.copied.length + " of " + plan.files.length + "." : r.error) + extra);
+      log("INFO", "copied " + r.copied.length + "/" + plan.files.length + " into " + S.type + "/" + folder + " in " + (Date.now() - t0) + " ms" + (r.ok ? "" : " (" + r.error + ")"));
+    }, function (e) { setBusy(false); toast(false, e.message); });
+  }
+  function addFiles() {
+    if (S.busy) return;
+    api.pickFiles(S.type).then(function (paths) {
+      if (!paths.length) return;
+      var target = S.folder && !isBI(S.folder) ? Promise.resolve(S.folder) : chooseFolder("Copy " + plural(paths.length, "file", "files") + " into");
+      return target.then(function (folder) { if (folder) return copyPaths(paths, folder); });
+    });
+  }
+  function folderFromSource(src) {
+    var nm = src.replace(/[\\\/]+$/, "").split(/[\\\/]/).pop() || "Folder";
+    var dir = folders().map(function (f) { return f.name.toLowerCase(); });
+    var n = nm, i = 2; while (dir.indexOf(n.toLowerCase()) >= 0) n = nm + " (" + (i++) + ")";
+    return api.createFolder(S.type, n);
+  }
+  function addFolder() {
+    if (S.busy) return;
+    api.pickFolder().then(function (src) {
+      if (!src) return;
+      var plan = api.planImport(S.type, [src]);
+      if (!plan.files.length) { toast(false, "No " + LABEL[S.type].many + " in that folder (" + LABEL[S.type].ext + ")."); return; }
+      var n; try { n = folderFromSource(src); } catch (e) { toast(false, e.message); return; }
+      dirty(); return copyPaths([src], n);
+    });
+  }
+  // Windows drop. CEP may or may not give file paths; without them the bytes are read and written.
+  function onDrop(e) {
+    e.preventDefault(); $("view-medialib").classList.remove("ml-dragging");
+    if (S.busy) return;
+    var dt = e.dataTransfer, items = [], withPath = [];
+    Array.prototype.forEach.call(dt.files || [], function (f) { if (f.path) withPath.push(f.path); });
+    if (withPath.length && withPath.length === (dt.files || []).length) { dropPaths(withPath); return; }
+    Array.prototype.forEach.call(dt.items || [], function (it) { var en = it.webkitGetAsEntry && it.webkitGetAsEntry(); if (en) items.push(en); });
+    if (!items.length) { toast(false, "Nothing to copy."); return; }
+    readEntries(items).then(function (list) {
+      var ok = list.filter(function (x) { return api.allowed(S.type, x.file.name); });
+      if (!ok.length) { toast(false, "No " + LABEL[S.type].many + " there (" + LABEL[S.type].ext + ")."); return; }
+      var target = S.folder && !isBI(S.folder) ? Promise.resolve(S.folder) : (items.length === 1 && items[0].isDirectory ? Promise.resolve(folderFromSource(items[0].name)) : chooseFolder("Copy " + plural(ok.length, "file", "files") + " into"));
+      return target.then(function (folder) {
+        if (!folder) return;
+        setBusy(true); var i = 0, done = 0;
+        var step = function () {
+          if (i >= ok.length || cancelCopy) { setBusy(false); dirty(); S.folder = folder; render(); toast(true, "Copied " + plural(done, LABEL[S.type].one, LABEL[S.type].many) + " into “" + folder + "”."); return; }
+          var x = ok[i++];
+          $("mlProgTxt").textContent = "Copying " + i + " of " + ok.length + " · " + x.file.name; $("mlProgBar").style.width = Math.round(i * 100 / ok.length) + "%";
+          x.file.arrayBuffer().then(function (b) { api.writeBlob(S.type, folder, x.file.name, b); done++; step(); }, function () { step(); });
+        };
+        step();
+      });
+    });
+  }
+  function readEntries(entries) {
+    var out = [];
+    function walk(en, depth) {
+      if (en.isFile) return new Promise(function (r) { en.file(function (f) { out.push({ file: f }); r(); }, function () { r(); }); });
+      if (!en.isDirectory || depth > 8) return Promise.resolve();
+      var rd = en.createReader(), all = [];
+      return new Promise(function (r) {
+        (function more() { rd.readEntries(function (l) { if (!l.length) { r(all); return; } all = all.concat(Array.prototype.slice.call(l)); more(); }, function () { r(all); }); })();
+      }).then(function (l) { return l.reduce(function (p, x) { return p.then(function () { return walk(x, depth + 1); }); }, Promise.resolve()); });
+    }
+    return entries.reduce(function (p, en) { return p.then(function () { return walk(en, 0); }); }, Promise.resolve()).then(function () { return out; });
+  }
+  function dropPaths(paths) {
+    var fs = global.require ? global.require("fs") : null;
+    var isD = function (p) { try { return fs.statSync(p).isDirectory(); } catch (e) { return false; } };
+    var dirs = fs ? paths.filter(isD) : [], loose = paths.filter(function (p) { return dirs.indexOf(p) < 0; });
+    if (S.folder && !isBI(S.folder)) { copyPaths(paths, S.folder); return; }
+    var chain = Promise.resolve();
+    dirs.forEach(function (d) {
+      chain = chain.then(function () {
+        if (!api.planImport(S.type, [d]).files.length) return;
+        var n; try { n = folderFromSource(d); } catch (e) { toast(false, e.message); return; }
+        dirty(); return copyPaths([d], n);
+      });
+    });
+    if (loose.length) chain = chain.then(function () { return chooseFolder("Copy " + plural(loose.length, "file", "files") + " into").then(function (f) { if (f) return copyPaths(loose, f); }); });
+  }
+
+  // ---- events --------------------------------------------------------------------------------
+  function go(type, folder, fav) {
+    S.type = type; S.folder = folder || null; S.fav = !!fav; S.q = ""; $("mlQ").value = ""; dirty(); render();
+  }
+  function wire() {
+    $("mlKind").addEventListener("click", function (e) {
+      var b = e.target.closest("button[data-k]"); if (!b || b.getAttribute("data-k") === S.type) return;
+      endNewFolder(); S.fq = ""; $("mlFq").value = ""; go(b.getAttribute("data-k"));
+    });
+    $("mlFq").addEventListener("input", function () { S.fq = this.value; render(); });
+    $("mlNewF").addEventListener("click", startNewFolder);
+    $("mlNewName").addEventListener("keydown", function (e) {
+      if (e.key === "Enter") { e.preventDefault(); saveNewFolder(); }
+      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); endNewFolder(); $("mlNewF").focus(); }
+    });
+    $("mlNewOk").addEventListener("click", saveNewFolder);
+    $("mlNewCancel").addEventListener("click", endNewFolder);
+    var qTimer = null;
+    $("mlQ").addEventListener("input", function () { var v = this.value.trim(); clearTimeout(qTimer); qTimer = setTimeout(function () { S.q = v; render(); }, 150); });
+    $("mlBack").addEventListener("click", function () { if (S.q) { S.q = ""; $("mlQ").value = ""; render(); } else go(S.type); });
+    $("mlAddFiles").addEventListener("click", addFiles);
+    $("mlAddFolder").addEventListener("click", addFolder);
+    $("mlCancelCopy").addEventListener("click", function () { cancelCopy = true; });
+
+    var view = $("view-medialib");
+    view.addEventListener("click", function (e) {
+      var t = e.target;
+      if (t.closest("#mlMenu") || t.closest("#mlDlgWrap")) return;
+      if (t.closest("[data-more]")) { var tg = targetOf(t); if (tg) { var r = t.closest("[data-more]").getBoundingClientRect(); openMenu(tg, r.left, r.bottom + 2); } return; }
+      if (t.closest("#mlNewCard")) { startNewFolder(); return; }
+      var goEl = t.closest("[data-go]");
+      if (goEl) { endNewFolder(); go(S.type, null, goEl.getAttribute("data-go") === "fav"); return; }
+      var act = t.closest("[data-act]"), row = t.closest("[data-i]");
+      if (act && row) {
+        var f = shownFiles[+row.getAttribute("data-i")]; if (!f) return;
+        var a = act.getAttribute("data-act");
+        if (a === "play") togglePlay(row, f);
+        else if (a === "add") addToPremiere(f, act);
+        else if (a === "star") { var on = !act.classList.contains("on"); api.setFavorite(S.type, f.folder, f.name, on); act.classList.toggle("on", on); act.setAttribute("aria-pressed", on); renderSide(); }
+        return;
+      }
+      var fe = t.closest("[data-folder]");
+      if (fe && !t.closest(".ml-ovtxt")) { endNewFolder(); go(S.type, fe.getAttribute("data-folder")); }
+    });
+    view.addEventListener("dblclick", function (e) {
+      var row = e.target.closest("[data-i]"); if (!row || e.target.closest("button")) return;
+      var f = shownFiles[+row.getAttribute("data-i")]; if (f) addToPremiere(f, null);
+    });
+    view.addEventListener("contextmenu", function (e) {
+      var tg = targetOf(e.target); if (!tg) return;
+      e.preventDefault(); openMenu(tg, e.clientX, e.clientY);
+    });
+    document.addEventListener("keydown", function (e) { if (e.key === "Tab" || e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) usingKeys = true; }, true);
+    document.addEventListener("mousedown", function () { usingKeys = false; }, true);
+    view.addEventListener("keydown", function (e) {
+      if (!$("mlDlgWrap").hidden) {
+        if (e.key === "Escape") { e.preventDefault(); if (dlgClose && dlgClose._resolve) { var r = dlgClose._resolve; dlgClose(); r(null); } else if (dlgClose) dlgClose(); }
+        else if (e.key === "Tab") { // keep focus inside the dialog
+          var fs = Array.prototype.filter.call($("mlDlg").querySelectorAll("button,input,select"), function (x) { return !x.hidden && !x.disabled; });
+          if (!fs.length) return;
+          var i = fs.indexOf(document.activeElement);
+          if (e.shiftKey && i <= 0) { e.preventDefault(); fs[fs.length - 1].focus(); } else if (!e.shiftKey && i === fs.length - 1) { e.preventDefault(); fs[0].focus(); }
+        }
+        return;
+      }
+      if (!$("mlMenu").hidden) {
+        var items = Array.prototype.slice.call($("mlMenu").querySelectorAll("button")), k = items.indexOf(document.activeElement);
+        if (e.key === "Escape") { e.preventDefault(); closeMenu(); }
+        else if (e.key === "ArrowDown") { e.preventDefault(); items[(k + 1) % items.length].focus(); }
+        else if (e.key === "ArrowUp") { e.preventDefault(); items[(k - 1 + items.length) % items.length].focus(); }
+        else if (e.key === "Tab") { e.preventDefault(); closeMenu(); }
+        return;
+      }
+      var el = document.activeElement;
+      if ((e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) && el && el.closest && el.closest("[data-menu]")) {
+        e.preventDefault(); var tg = targetOf(el), r2 = el.getBoundingClientRect(); if (tg) openMenu(tg, r2.left + 20, r2.top + 20); return;
+      }
+      if (e.key === "Delete" && el && el.closest && el.closest("[data-menu]") && el.tagName !== "INPUT") { var t2 = targetOf(el); if (t2) { e.preventDefault(); askDelete(t2); } return; }
+      if (e.key === "Enter" && el && el.matches && el.matches("[data-folder],[data-go]")) { e.preventDefault(); el.click(); }
+    });
+    $("mlMenu").addEventListener("click", function (e) { var b = e.target.closest("[data-m]"); if (b) menuAction(b.getAttribute("data-m")); });
+    document.addEventListener("mousedown", function (e) { if (!$("mlMenu").hidden && !e.target.closest("#mlMenu")) closeMenu(); }, true);
+    $("mlDlgWrap").addEventListener("mousedown", function (e) {
+      if (e.target === $("mlDlgWrap") && dlgClose) { var r = dlgClose._resolve; dlgClose(); if (r) r(null); }
+    });
+    global.addEventListener("blur", closeMenu);
+    var dragN = 0;
+    view.addEventListener("dragenter", function (e) { e.preventDefault(); dragN++; view.classList.add("ml-dragging"); });
+    view.addEventListener("dragover", function (e) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; });
+    view.addEventListener("dragleave", function () { if (--dragN <= 0) { dragN = 0; view.classList.remove("ml-dragging"); } });
+    view.addEventListener("drop", function (e) { dragN = 0; onDrop(e); });
+    // overlays play on hover
+    $("mlBody").addEventListener("mouseover", function (e) {
+      var pic = e.target.closest(".ml-ov"); if (!pic) return;
+      var box = pic.querySelector("[data-movie]"); if (!box || box.querySelector("video")) return;
+      var f = shownFiles[+pic.getAttribute("data-i")]; if (!f) return;
+      var v = document.createElement("video"); v.muted = true; v.loop = true; v.autoplay = true; v.setAttribute("playsinline", ""); v.src = api.fileUrl(f.path);
+      v.onerror = function () { v.remove(); };
+      box.appendChild(v);
+      var leave = function (ev) { if (pic.contains(ev.relatedTarget)) return; pic.removeEventListener("mouseout", leave); try { v.pause(); v.removeAttribute("src"); v.load(); } catch (x) {} v.remove(); };
+      pic.addEventListener("mouseout", leave);
+    });
+    global.addEventListener("resize", function () {
+      Array.prototype.forEach.call(document.querySelectorAll("#mlBody canvas"), function (cv) { if (cv._peaks) drawWave(cv, cv._peaks, 0); });
+    });
+  }
+
+  function init() {
+    if (started) return true;
+    try {
+      api = global.M6LibApi || (B.hasNode && global.M6LibCore ? realApi() : null);
+    } catch (e) { api = null; log("ERROR", "library init: " + e.message); }
+    if (!api) {
+      var why = !B.hasNode ? "Node.js is not available in this panel" : !global.M6LibCore ? "js/medialib_core.js did not load" : "unknown";
+      log("ERROR", "library not started: " + why);
+      $("mlBody").innerHTML = "<p class='ml-empty'>The Library could not start (" + esc(why) + "). Close and reopen the panel; if it stays, send the panel log.</p>";
+      return false;
+    }
+    started = true;
+    try { api.ensure(); } catch (e) { toast(false, "Can't make the library folder: " + e.message); }
+    try {   // the M6 sounds that came with this version: copied once into Sounds as an ordinary folder
+      var sd = api.soundsDir ? api.soundsDir() : null, seeded = sd ? api.seedSounds(sd) : null;
+      if (seeded && !seeded.ok) { toast(false, seeded.error); log("WARN", "M6 sounds: " + seeded.error); }
+      else if (seeded && seeded.added.length) {
+        var fn = seeded.folders.map(function (f) { return f.name; }).join(", ");
+        toast(true, seeded.added.length + " M6 sounds added to Library → Sounds → " + fn + ".");
+        log("INFO", "M6 sounds copied: " + seeded.added.join(", "));
+      }
+    } catch (e) { log("WARN", "M6 sounds: " + e.message); }
+    wire();
+    api.finalizeAll().then(function (n) { if (n) log("INFO", "sent " + n + " old deleted items to the Recycle Bin"); });
+    return true;
+  }
+
+  global.M6Library = {
+    shown: function () { if (init()) { dirty(); render(); } },
+    hidden: function () { stopAudio(); closeMenu(); },
+    _state: S, _api: function () { return api; }
+  };
+})(window);
