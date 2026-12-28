@@ -1,0 +1,584 @@
+(function () {
+  "use strict";
+  var B = window.M6Bridge;
+  var $ = function (id) { return document.getElementById(id); };
+
+  var categories = [];
+  var catalog = [];
+  var currentCategory = null;   // null = category home
+  var settings = {};
+  var panelVersion = "-";
+
+  var KIND_LABEL = {
+    "native-effect": "Effect",
+    "native-transition": "Transition",
+    "preset": "Preset"
+  };
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  function kv(el, rows) {
+    el.innerHTML = rows.map(function (r) {
+      return "<dt>" + esc(r[0]) + "</dt><dd>" + esc(r[1]) + "</dd>";
+    }).join("");
+  }
+
+  var toastTimer = null;
+  function toast(ok, text) {
+    var t = $("toast");
+    t.className = "toast " + (ok ? "ok" : "err");
+    t.textContent = text;
+    t.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.hidden = true; }, 4500);
+  }
+
+  // ---- tabs -------------------------------------------------------------------------------
+  Array.prototype.forEach.call(document.querySelectorAll(".tabs .tab"), function (t) {
+    t.addEventListener("click", function () {
+      document.querySelectorAll(".tabs .tab").forEach(function (x) { x.classList.toggle("active", x === t); });
+      document.querySelectorAll(".view").forEach(function (v) {
+        v.classList.toggle("active", v.id === "view-" + t.dataset.tab);
+      });
+      if (t.dataset.tab === "status") refreshStatus();
+      if (t.dataset.tab === "library") renderLibrary();
+      if (window.M6Color) { if (t.dataset.tab === "color") window.M6Color.shown(); else window.M6Color.hidden(); }
+      document.body.classList.toggle("ml-on", t.dataset.tab === "medialib");
+      if (window.M6Library) { if (t.dataset.tab === "medialib") window.M6Library.shown(); else window.M6Library.hidden(); }
+      if (window.M6BeatSync) { if (t.dataset.tab === "beat") window.M6BeatSync.shown(); else window.M6BeatSync.hidden(); }
+    });
+  });
+
+  // ---- catalog ----------------------------------------------------------------------------
+  function loadCatalog() {
+    return fetch("catalog/effects.json", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .catch(function () {
+        // file:// fetch is blocked in some CEF builds: fall back to Node.
+        if (B.hasNode) {
+          var path = window.require("path");
+          var dir = decodeURI(window.location.pathname).replace(/^\/([A-Za-z]:)/, "$1");
+          var file = path.join(path.dirname(dir), "catalog", "effects.json");
+          return JSON.parse(window.require("fs").readFileSync(file, "utf8"));
+        }
+        return { categories: [], items: [] };
+      })
+      .then(function (data) {
+        categories = data.categories || [];
+        // The test effect is a development tool.
+        catalog = (data.items || []).filter(function (it) { return it.matchName !== "M6 Vortex TestEffect"; });
+        if (data.version) panelVersion = data.version;
+        if (data.version) $("foot").textContent = "v" + data.version + (data.built ? " · " + data.built : "");
+        renderLibrary();
+      });
+  }
+
+  function loadedSet() {
+    var s = {};
+    B.readPluginStatuses().forEach(function (p) { s[p.matchName] = true; });
+    return s;
+  }
+
+  function categoryName(id) {
+    for (var i = 0; i < categories.length; i++) if (categories[i].id === id) return categories[i].name;
+    return id;
+  }
+
+  // ---- library rendering ------------------------------------------------------------------
+  var TYPES = ["all", "effects", "transitions", "presets", "favorites"];
+  var currentType = "all";      // the type tabs; remembered in the panel settings
+  var currentTab = "effects";   // under "All", inside a category: effects | transitions | presets
+
+  // ---- favourites ---------------------------------------------------------------------------
+  var favs = [];
+  function itemKey(it) { return "i:" + it.matchName; }
+  function presetKey(it, pr) { return "p:" + it.matchName + "|" + pr.name; }
+  function isFav(key) { return favs.indexOf(key) >= 0; }
+  function starHtml(key) {
+    var on = isFav(key);
+    return "<button class='fav" + (on ? " on" : "") + "' data-fav='" + esc(key) + "' title='" +
+           (on ? "Remove from Favorites" : "Add to Favorites") + "'>" + (on ? "\u2605" : "\u2606") + "</button>";
+  }
+  function toggleFav(key) {
+    var i = favs.indexOf(key);
+    if (i >= 0) favs.splice(i, 1); else favs.push(key);
+    if (!B.writeFavorites(favs)) toast(false, "Could not save your favorites.");
+    renderLibrary();
+    if (!$("presetDrawer").hidden && drawerItem) openPresets(drawerItem.id);
+  }
+  function itemByMatch(m) {
+    for (var i = 0; i < catalog.length; i++) if (catalog[i].matchName === m) return catalog[i];
+    return null;
+  }
+
+  function plural(n, word) { return n + " " + word + (n === 1 ? "" : "s"); }
+
+  function cardHtml(it, loaded) {
+    var ok = !!loaded[it.matchName];
+    return "<div class='item" + (ok ? "" : " disabled") + "' data-id='" + esc(it.id) + "'>" + starHtml(itemKey(it)) +
+             (it.thumb ? "<div class='thumb' style=\"background-image:url('" + esc(it.thumb) + "')\"></div>" : "<div class='thumb'></div>") +
+             "<div class='name'>" + esc(it.name) + "</div>" +
+             "<div class='desc'>" + esc(it.description || "") + "</div>" +
+             "<div class='meta'><span class='badge " + esc(it.kind) + "'>" + esc(KIND_LABEL[it.kind] || it.kind) +
+             "</span><span>" + (ok ? "Loaded" : "Not installed") + "</span></div>" +
+             (ok ? "<button class='btn primary apply' data-apply='" + esc(it.id) + "'>Apply</button>" : "") +
+             (ok && it.presets && it.presets.length
+                ? "<button class='presets-btn' data-presets='" + esc(it.id) + "'>Presets (" + it.presets.length + ")</button>" : "") +
+           "</div>";
+  }
+
+  // At most 300 cards at once: a one-letter search can match thousands of presets.
+  function presetRowsHtml(items, loaded, filter) {
+    var rows = [], LIMIT = 300;
+    items.forEach(function (it) {
+      if (!loaded[it.matchName]) return;
+      (it.presets || []).forEach(function (pr, i) {
+        if (filter && !filter(it, pr)) return;
+        rows.push("<div class='item preset-card'>" + starHtml(presetKey(it, pr)) + "<div class='name'>" + esc(pr.name) + "</div>" +
+                  "<div class='desc'>" + esc(it.name) + "</div>" +
+                  "<div class='meta'><span class='badge " + esc(it.kind) + "'>" + esc(KIND_LABEL[it.kind] || it.kind) + " preset</span></div>" +
+                  "<button class='btn primary' data-preset-of='" + esc(it.id) + "' data-preset-index='" + i + "'>Apply</button></div>");
+      });
+    });
+    return rows.slice(0, LIMIT).join("") +
+           (rows.length > LIMIT ? "<p class='hint more'>Showing the first " + LIMIT + " of " + rows.length + ". Type more letters to narrow it down.</p>" : "");
+  }
+
+  function has(text, q) { return String(text).toLowerCase().indexOf(q) >= 0; }
+  function ofType(items, type) {
+    if (type === "effects") return items.filter(function (it) { return it.kind === "native-effect"; });
+    if (type === "transitions") return items.filter(function (it) { return it.kind === "native-transition"; });
+    if (type === "presets") return items.filter(function (it) { return it.presets && it.presets.length; });
+    return items;
+  }
+  function presetCount(items) {
+    return items.reduce(function (n, it) { return n + (it.presets ? it.presets.length : 0); }, 0);
+  }
+
+  // What the library can show. "All" lists every item, with a note for tools Premiere has not
+  // loaded; the Effects / Transitions / Presets tabs list only what can be applied right now, so
+  // they never show a greyed or empty card.
+  function visibleItems(loaded) {
+    if (currentType === "all") return catalog;
+    return ofType(catalog, currentType).filter(function (it) { return loaded[it.matchName]; });
+  }
+
+  function categoryCardHtml(c, all, loaded) {
+    var items = all.filter(function (it) { return it.category === c.id; });
+    if (!items.length) return "";
+    var fx = ofType(items, "effects").length, tr = ofType(items, "transitions").length, pr = presetCount(items);
+    var ready = items.filter(function (it) { return loaded[it.matchName]; }).length;
+    var parts = [];
+    if (fx && (currentType === "all" || currentType === "effects")) parts.push(plural(fx, "effect"));
+    if (tr && (currentType === "all" || currentType === "transitions")) parts.push(plural(tr, "transition"));
+    if (pr && (currentType === "all" || currentType === "presets")) parts.push(plural(pr, "preset"));
+    var cover = items.filter(function (it) { return it.thumb; })[0];
+    return "<div class='item category' data-cat='" + esc(c.id) + "'>" +
+             (cover ? "<div class='thumb' style=\"background-image:url('" + esc(cover.thumb) + "')\"></div>" : "<div class='thumb'></div>") +
+             "<div class='name'>" + esc(c.name) + "</div>" +
+             "<div class='count' title='" + esc(parts.join(" · ")) + "'>" + plural(fx + tr, "tool") + "</div>" +
+             (ready < items.length ? "<div class='count warn'>" + (items.length - ready) + " not installed</div>" : "") +
+           "</div>";
+  }
+
+  // The Favorites tab: favourites grouped as Effects / Transitions / Presets, in the order added.
+  function favoritesHtml(q, loaded) {
+    var fx = [], tr = [], pr = [];
+    favs.forEach(function (k) {
+      if (k.indexOf("i:") === 0) {
+        var it = itemByMatch(k.slice(2));
+        if (!it || (q && !has(it.name + " " + categoryName(it.category) + " " + (it.description || ""), q))) return;
+        (it.kind === "native-transition" ? tr : fx).push(cardHtml(it, loaded));
+      } else if (k.indexOf("p:") === 0) {
+        var bar = k.indexOf("|"), owner = itemByMatch(k.slice(2, bar)), name = k.slice(bar + 1);
+        if (!owner || !loaded[owner.matchName]) return;
+        (owner.presets || []).forEach(function (p, i) {
+          if (p.name !== name || (q && !has(p.name + " " + owner.name, q))) return;
+          pr.push("<div class='item preset-card'>" + starHtml(k) + "<div class='name'>" + esc(p.name) + "</div>" +
+                  "<div class='desc'>" + esc(owner.name) + "</div>" +
+                  "<div class='meta'><span class='badge " + esc(owner.kind) + "'>" + esc(KIND_LABEL[owner.kind] || owner.kind) + " preset</span></div>" +
+                  "<button class='btn primary' data-preset-of='" + esc(owner.id) + "' data-preset-index='" + i + "'>Apply</button></div>");
+        });
+      }
+    });
+    var group = function (title, cards) {
+      return cards.length ? "<h3 class='fav-group'>" + title + " (" + cards.length + ")</h3>" + cards.join("") : "";
+    };
+    return group("Effects", fx) + group("Transitions", tr) + group("Presets", pr);
+  }
+
+  function renderLibrary() {
+    var q = $("search").value.trim().toLowerCase();
+    var loaded = loadedSet();
+    var all = visibleItems(loaded);
+    var cards = function (items) { return items.map(function (it) { return cardHtml(it, loaded); }).join(""); };
+    Array.prototype.forEach.call($("typeTabs").children, function (b) {
+      var on = b.getAttribute("data-type") === currentType;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    $("search").placeholder = currentType === "all" ? "Search effects, transitions, presets…" : "Search " + currentType + "…";
+
+    var html, empty = "", atHome = !q && currentCategory === null;
+    $("crumbs").hidden = atHome;
+    $("catTabs").hidden = true;
+    if (currentType === "favorites") {
+      $("crumbs").hidden = true;
+      html = favoritesHtml(q, loaded);
+      empty = favs.length ? "No favorites match." :
+        "No favorites yet. Press the \u2606 star on any effect, transition or preset card and it shows up here.";
+    } else if (atHome) {
+      html = categories.map(function (c) { return categoryCardHtml(c, all, loaded); }).join("");
+      empty = "Premiere has not loaded any M6 Vortex tools yet. Restart Premiere, then open this panel again.";
+    } else if (q) {
+      $("crumbCurrent").textContent = "Search results";
+      var match = function (it) { return has(it.name + " " + categoryName(it.category), q); };
+      if (currentType === "presets") {
+        html = presetRowsHtml(all, loaded, function (it, pr) { return match(it) || has(pr.name, q); });
+      } else {
+        html = cards(all.filter(function (it) {
+          return match(it) || has(it.kind + " " + (it.description || ""), q) ||
+                 (it.presets || []).some(function (pr) { return has(pr.name, q); });
+        }));
+      }
+      empty = "No " + (currentType === "all" ? "items" : currentType) + " match.";
+    } else {
+      $("crumbCurrent").textContent = categoryName(currentCategory);
+      var inCat = all.filter(function (it) { return it.category === currentCategory; });
+      var show = currentType;
+      if (currentType === "all") {
+        var n = { effects: ofType(inCat, "effects").length, transitions: ofType(inCat, "transitions").length, presets: presetCount(inCat) };
+        if (!n[currentTab]) currentTab = n.effects ? "effects" : n.transitions ? "transitions" : "presets";
+        show = currentTab;
+        $("catTabs").hidden = false;
+        $("catTabs").innerHTML = ["effects", "transitions", "presets"].map(function (t) {
+          return "<button class='seg-btn" + (show === t ? " active" : "") + "' data-tab='" + t + "'" + (n[t] ? "" : " disabled") + ">" +
+                 t.charAt(0).toUpperCase() + t.slice(1) + " (" + n[t] + ")</button>";
+        }).join("");
+      }
+      html = show === "presets" ? presetRowsHtml(inCat, loaded) : cards(ofType(inCat, show));
+      empty = "Nothing installed here yet.";
+    }
+    $("grid").innerHTML = html;
+    $("grid").className = "grid" + (atHome && currentType !== "favorites" ? " cats" : "");   // styling hook only
+    $("emptyMsg").hidden = !!html;
+    $("emptyMsg").textContent = empty;
+    $("tip").hidden = atHome;
+  }
+
+  function chooseType(type) {
+    if (TYPES.indexOf(type) < 0) type = "all";
+    currentType = type;
+    if (type === "favorites") currentCategory = null;
+    $("presetDrawer").hidden = true;
+    // Stay in the open category if it has something of this type, otherwise go to the categories.
+    var loaded = loadedSet();
+    if (currentCategory !== null && !visibleItems(loaded).some(function (it) { return it.category === currentCategory; })) currentCategory = null;
+    if (settings.libraryType !== type) { settings.libraryType = type; B.writePanelSettings(settings); }
+    renderLibrary();
+  }
+  $("typeTabs").addEventListener("click", function (e) {
+    var b = e.target.closest("[data-type]");
+    if (b) chooseType(b.getAttribute("data-type"));
+  });
+
+  function itemById(id) {
+    for (var i = 0; i < catalog.length; i++) if (catalog[i].id === id) return catalog[i];
+    return null;
+  }
+
+  function apply(id) {
+    var it = itemById(id);
+    if (!it) return;
+    if (!loadedSet()[it.matchName]) { toast(false, it.name + " is still in development."); return; }
+    if (settings.quickApply === false) {
+      toast(false, "Quick apply is off (Settings). Use the Effects panel: search “" + it.name + "”.");
+      return;
+    }
+    toast(true, "Applying " + it.name + "…");
+    B.applyToSelection(it, 30).then(function (r) {
+      if (r.ok) {
+        toast(true, it.kind === "native-transition"
+          ? it.name + " added at " + r.applied + " cut" + (r.applied === 1 ? "" : "s") + "."
+          : it.name + " applied to " + r.applied + " clip" + (r.applied === 1 ? "" : "s") + ".");
+      } else if (r.applied > 0) {
+        toast(false, "Applied to " + r.applied + " of " + r.selected + ". Failed: " + r.failed.join(", "));
+      } else {
+        toast(false, r.error || ("Could not apply " + it.name + "."));
+      }
+    });
+  }
+
+  // ---- presets ------------------------------------------------------------------------------
+  var drawerItem = null;
+  function spec(it, pr) {
+    return (it.params || []).map(function (p, i) {
+      var v = pr.values[i];
+      if (p.kind === "popup" && p.choices) v = p.choices[v - 1] || v;
+      else if (p.kind === "checkbox") v = v ? "on" : "off";
+      else if (p.kind === "color") v = "rgb(" + v.join(",") + ")";
+      else if (p.kind === "point") v = v[0] + "%," + v[1] + "%";
+      else if (p.percent) v = v + "%";
+      return p.name + " " + v;
+    }).join(" · ");
+  }
+  function openPresets(id) {
+    var it = itemById(id);
+    if (!it) return;
+    drawerItem = it;
+    $("presetTitle").textContent = it.name + " presets";
+    $("presetSub").textContent = it.kind === "native-transition"
+      ? "Adds the transition at the selected cuts; set the listed values in Effect Controls (Premiere has no scripting API for transition settings)."
+      : "Adds the effect to the selected clips with these settings.";
+    $("presetList").innerHTML = it.presets.map(function (pr, i) {
+      return "<li>" + starHtml(presetKey(it, pr)) + "<div><div class='pname'>" + esc(pr.name) + "</div><div class='pspec'>" + esc(spec(it, pr)) + "</div></div>" +
+             "<button class='btn primary' data-preset='" + i + "'>Apply</button></li>";
+    }).join("");
+    $("presetDrawer").hidden = false;
+  }
+  function applyPreset(i) {
+    var it = drawerItem, pr = it && it.presets[i];
+    if (!pr) return;
+    if (it.kind === "native-transition") { apply(it.id); return; }
+    toast(true, "Applying " + it.name + " · " + pr.name + "…");
+    B.applyPreset(it, pr).then(function (r) {
+      if (r.ok) toast(true, it.name + " · " + pr.name + " applied to " + r.applied + " clip" + (r.applied === 1 ? "" : "s") + ".");
+      else if (r.applied > 0) toast(false, "Applied, but some settings could not be set: " + (r.unset || []).concat(r.failed || []).join(", "));
+      else toast(false, r.error || ("Could not apply " + pr.name + "."));
+    });
+  }
+  $("presetList").addEventListener("click", function (e) {
+    var star = e.target.closest("[data-fav]");
+    if (star) { toggleFav(star.getAttribute("data-fav")); return; }
+    var b = e.target.closest("[data-preset]");
+    if (b) applyPreset(Number(b.getAttribute("data-preset")));
+  });
+  $("presetClose").addEventListener("click", function () { $("presetDrawer").hidden = true; });
+
+  $("grid").addEventListener("click", function (e) {
+    var star = e.target.closest("[data-fav]");
+    if (star) { e.stopPropagation(); toggleFav(star.getAttribute("data-fav")); return; }
+    var pb = e.target.closest("[data-presets]");
+    if (pb) { openPresets(pb.getAttribute("data-presets")); return; }
+    var btn = e.target.closest("[data-apply]");
+    if (btn) { apply(btn.getAttribute("data-apply")); return; }
+    var cat = e.target.closest(".item.category");
+    var pc = e.target.closest("[data-preset-of]");
+    if (pc) {
+      drawerItem = itemById(pc.getAttribute("data-preset-of"));
+      applyPreset(Number(pc.getAttribute("data-preset-index")));
+      return;
+    }
+    if (cat) {
+      currentCategory = cat.getAttribute("data-cat");
+      currentTab = "effects";
+      renderLibrary();
+      return;
+    }
+    var card = e.target.closest(".item.disabled");
+    if (card) toast(false, "This effect is still in development.");
+  });
+  $("grid").addEventListener("dblclick", function (e) {
+    if (e.target.closest("[data-fav]")) return;
+    var card = e.target.closest(".item[data-id]");
+    if (card && !card.classList.contains("disabled")) apply(card.getAttribute("data-id"));
+  });
+  // ---- moving previews ----------------------------------------------------------------------
+  // Pointing at a card plays previews/<name>.webp in place of its picture: 20 frames in a 5x4
+  // grid, rendered by the real effect code (tools/gen_previews.py). Loaded only when pointed at.
+  var PV = { cols: 5, rows: 4, ms: 80 };
+  var pv = null;   // { card, box, timer }
+  function stopPreview() {
+    if (!pv) return;
+    clearTimeout(pv.timer);
+    clearInterval(pv.timer);
+    if (pv.box && pv.box.parentNode) pv.box.parentNode.removeChild(pv.box);
+    pv = null;
+  }
+  function startPreview(card) {
+    var it = itemById(card.getAttribute("data-id")), thumb = card.querySelector(".thumb");
+    if (!it || !it.thumb || !thumb) return;
+    var me = pv = { card: card, box: null, timer: 0 };
+    var url = it.thumb.replace("thumbs/", "previews/").replace(/\.jpg$/, ".webp");
+    me.timer = setTimeout(function () {   // passing over a card does not load anything
+      var img = new Image();
+      img.onload = function () {
+        if (pv !== me || !card.isConnected) return;
+        var box = me.box = document.createElement("div"), frame = 0;
+        var w = Math.max(thumb.clientWidth, thumb.clientHeight * 16 / 9);   // fills the picture, like "cover"
+        box.className = "pv";
+        box.style.width = w + "px";
+        box.style.height = w * 9 / 16 + "px";
+        box.style.backgroundImage = "url('" + url + "')";
+        function draw() {
+          box.style.backgroundPosition = (frame % PV.cols) / (PV.cols - 1) * 100 + "% " + Math.floor(frame / PV.cols) / (PV.rows - 1) * 100 + "%";
+        }
+        draw();
+        thumb.appendChild(box);
+        me.timer = setInterval(function () {
+          if (!card.isConnected) { stopPreview(); return; }
+          frame = (frame + 1) % (PV.cols * PV.rows);
+          draw();
+        }, PV.ms);
+      };
+      img.src = url;   // a tool without a preview keeps its picture
+    }, 120);
+  }
+  $("grid").addEventListener("mouseover", function (e) {
+    var card = e.target.closest(".item[data-id]");
+    if (pv && pv.card === card) return;
+    stopPreview();
+    if (card) startPreview(card);
+  });
+  $("grid").addEventListener("mouseleave", stopPreview);
+
+  $("crumbBack").addEventListener("click", function () {
+    currentCategory = null;
+    $("search").value = searchText = "";
+    renderLibrary();
+  });
+  $("catTabs").addEventListener("click", function (e) {
+    var b = e.target.closest("[data-tab]");
+    if (!b || b.disabled) return;
+    currentTab = b.getAttribute("data-tab");
+    renderLibrary();
+  });
+
+  // ---- host / status ----------------------------------------------------------------------
+  function setHost(ok, text) {
+    $("hostDot").className = "dot " + (ok ? "ok" : "err");
+    $("hostText").textContent = text;
+  }
+
+  function refreshHost() {
+    return B.ping().then(function (r) {
+      if (r.ok) setHost(true, "Premiere " + r.version);
+      else setHost(false, B.hasCEP ? "Host error" : "Preview mode");
+      var env = B.hostEnvironment();
+      kv($("hostInfo"), [
+        ["CEP", B.hasCEP ? "yes" : "no (browser preview)"],
+        ["Node.js", B.hasNode ? "enabled" : "unavailable"],
+        ["App", r.ok ? r.app : "-"],
+        ["Version", r.ok ? r.version + " (build " + r.build + ")" : (r.error || "-")],
+        ["Locale", env ? env.appUILocale : navigator.language]
+      ]);
+    });
+  }
+
+  function refreshModules() {
+    var mods = B.readPluginStatuses();
+    $("modules").innerHTML = mods.length
+      ? mods.map(function (m) {
+          return "<li><span>" + esc(m.displayName) + "</span><span>" + esc(m.pluginVersion) +
+                 " · " + esc(m.host) + " " + esc(m.hostVersion) + "</span></li>";
+        }).join("")
+      : "<li class='none'>No native module has reported yet.</li>";
+  }
+
+  function refreshContext() {
+    return B.getContext().then(function (c) {
+      if (!c.ok) { kv($("seqInfo"), [["Sequence", c.error || "-"]]); return; }
+      kv($("seqInfo"), [
+        ["Project", c.project || "-"],
+        ["Sequence", c.sequence ? c.sequence.name : "none open"],
+        ["Frame", c.sequence ? c.sequence.width + " × " + c.sequence.height : "-"],
+        ["Selected clips", String((c.selection || []).length)]
+      ]);
+    });
+  }
+
+  function refreshStatus() {
+    refreshHost();
+    refreshModules();
+    refreshContext();
+  }
+  $("refreshCtx").addEventListener("click", refreshContext);
+
+  // ---- settings ---------------------------------------------------------------------------
+  function loadSettings() {
+    settings = B.readPanelSettings();
+    favs = B.readFavorites();
+    if (settings.gpu) $("gpuPref").value = settings.gpu;
+    if (settings.quality) $("quality").value = settings.quality;
+    $("quickApply").checked = settings.quickApply !== false;
+    if (TYPES.indexOf(settings.libraryType) >= 0) currentType = settings.libraryType;
+    showDiag();
+  }
+  function showDiag() {
+    kv($("diag"), [
+      ["Bridge dir", B.runtimeDir() || "(browser storage)"],
+      ["Panel", panelVersion]
+    ]);
+  }
+
+  $("saveSettings").addEventListener("click", function () {
+    settings = { gpu: $("gpuPref").value, quality: $("quality").value, quickApply: $("quickApply").checked, libraryType: currentType };
+    var ok = B.writePanelSettings(settings);
+    var m = $("savedMsg");
+    m.textContent = ok ? "Saved" : "Could not save";
+    m.hidden = false;
+    setTimeout(function () { m.hidden = true; }, 1800);
+  });
+
+  // ---- keyboard ---------------------------------------------------------------------------
+  // The panel has no shortcuts and no undo of its own. CEP sends every key to Premiere unless a
+  // text field or a list has the focus, so the focus is given up as soon as such a control is done
+  // with: the next Ctrl+Z, space, etc. is Premiere's.
+  // Undo can also reach a panel as a command, without any key event. Chromium then takes back the
+  // last typing in the search box even when the box has no focus, and the library jumps from the
+  // results to the home page. So the box never keeps an undo history: it is replaced by a copy of
+  // itself when it loses the focus, and an undo while it has the focus is put back.
+  function releaseFocus() {
+    var el = document.activeElement;
+    if (el && el !== document.body) el.blur();
+  }
+  var searchText = "";
+  function forgetTyping() {
+    var old = $("search"), copy = old.cloneNode();
+    copy.value = old.value;
+    old.parentNode.replaceChild(copy, old);
+  }
+  var searchRow = $("search").parentNode, swapping = false;
+  searchRow.addEventListener("input", function (e) {
+    if (e.inputType === "historyUndo" || e.inputType === "historyRedo") {
+      B.log("INFO", "undo command ignored by the panel");
+      $("search").value = searchText;
+      releaseFocus();
+      return;
+    }
+    searchText = $("search").value;
+    renderLibrary();
+  });
+  searchRow.addEventListener("focusout", function () {
+    if (swapping) return;
+    swapping = true; // removing the box must not count as another focus change
+    setTimeout(function () {
+      if (document.activeElement !== $("search")) forgetTyping();
+      swapping = false;
+    }, 0);
+  });
+  document.addEventListener("click", function (e) {
+    // the Library's menu, dialogs and name fields need the keyboard (Enter / Escape) while they are open
+    if (!e.target.closest("#search, select, #mlMenu, #mlDlgWrap, .ml-newrow, #view-medialib input, #view-beat")) releaseFocus();
+  });
+  document.addEventListener("change", function (e) { if (e.target.tagName === "SELECT") releaseFocus(); });
+  document.addEventListener("keydown", function (e) {
+    var k = (e.key || "").toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && (k === "z" || k === "y")) {
+      B.log("INFO", "Ctrl+" + k + " seen by the panel, focus " + document.activeElement.tagName);
+      e.preventDefault();
+      releaseFocus();
+    } else if (e.target.id === "search" && (k === "enter" || k === "escape")) releaseFocus();
+  }, true);
+
+  // ---- boot -------------------------------------------------------------------------------
+  loadSettings();
+  loadCatalog().then(showDiag);
+  refreshHost();
+  B.log("INFO", "panel opened");
+  window.M6Panel = { renderLibrary: renderLibrary, refreshStatus: refreshStatus };
+})();

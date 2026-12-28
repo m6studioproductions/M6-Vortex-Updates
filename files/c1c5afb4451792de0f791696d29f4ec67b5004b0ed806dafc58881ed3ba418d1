@@ -1,0 +1,89 @@
+/*
+ * M6 Vortex - Beat Sync: saved beats per song.
+ * One small JSON file per song in %APPDATA%\M6Vortex\beat_saves (next to favorites and settings, outside the panel
+ * folder, so panel updates never touch it and the release tool never sees it). The file is named by the song's
+ * CONTENT (size + SHA-256 of three 64 KB parts), so a renamed or moved song is still known. Stored: the beats and
+ * the edits only (times in song-file seconds), the file name, the date - never audio, never a full path.
+ * Writes are atomic (tmp + rename) and keep one previous version (<key>.prev.json). A broken, foreign or older file
+ * reads as "nothing saved" and never throws.
+ */
+(function (root, factory) {
+  var api = factory();
+  if (typeof module === "object" && module.exports) module.exports = api;
+  if (typeof window !== "undefined") window.M6BeatSave = api;   // CEP mixed context has `module` too
+})(this, function () {
+  "use strict";
+  var FORMAT = 1, PART = 65536;
+
+  function sha256Hex(crypto, buf) { return crypto.createHash("sha256").update(buf).digest("hex"); }
+  // key from the bytes: size + three 64 KB parts (start, middle, end); fast for long songs, same for a copy
+  function keyOf(crypto, bytes) {
+    var u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), n = u8.length, h = crypto.createHash("sha256");
+    h.update(String(n) + ":");
+    [0, Math.max(0, (n >> 1) - (PART >> 1)), Math.max(0, n - PART)].forEach(function (a) { h.update(u8.subarray(a, Math.min(n, a + PART))); });
+    return h.digest("hex").slice(0, 32);
+  }
+  function round(t) { return Math.round(t * 10000) / 10000; }
+
+  // the part of the panel state that is saved (and compared)
+  function pack(st) {
+    var A = st.A;
+    return {
+      format: FORMAT, engine: A.version || 0, name: String(st.name || "").split(/[\\\/]/).pop(), saved: st.saved || new Date().toISOString(),
+      bpm: Math.round(A.bpm * 100) / 100, phase: A.phase, phase0: A.phase0 == null ? null : A.phase0,
+      downbeats: A.downbeats ? A.downbeats.map(function (d) { return { start: d.start === -Infinity ? null : round(d.start), at: round(d.at) }; }) : null,
+      beats: A.beats.map(round), every: st.every, sensitivity: st.sensitivity == null ? 50 : st.sensitivity, manual: !!st.manual,
+      cuts: st.cuts.map(function (c) { var o = { t: round(c.t), kind: c.kind }; if (c.manual) o.manual = 1; return o; }),
+      shift: st.shift ? round(st.shift) : 0      // "Shift all": seconds every line was moved by hand (already in beats and cuts)
+    };
+  }
+  function valid(s) {
+    if (!s || typeof s !== "object" || s.format !== FORMAT) return false;
+    if (!Array.isArray(s.beats) || !Array.isArray(s.cuts) || !(s.bpm > 0)) return false;
+    for (var i = 0; i < s.beats.length; i++) if (typeof s.beats[i] !== "number" || !isFinite(s.beats[i])) return false;
+    for (i = 0; i < s.cuts.length; i++) if (!s.cuts[i] || typeof s.cuts[i].t !== "number" || !isFinite(s.cuts[i].t)) return false;
+    return true;
+  }
+  // put a saved state onto a fresh analysis of the same song (sections, energy, events stay from the new analysis)
+  function unpack(s, Anew) {
+    var A = Object.assign({}, Anew, { beats: s.beats.slice(), bpm: s.bpm, phase: s.phase, phase0: s.phase0,
+      downbeats: s.downbeats ? s.downbeats.map(function (d) { return { start: d.start == null ? -Infinity : d.start, at: d.at }; }) : null });
+    return { A: A, every: s.every, sensitivity: s.sensitivity, manual: !!s.manual, shift: typeof s.shift === "number" && isFinite(s.shift) && Math.abs(s.shift) < 5 ? s.shift : 0,
+             cuts: s.cuts.map(function (c) { var o = { t: c.t, kind: c.kind }; if (c.manual) o.manual = true; return o; }) };
+  }
+  function same(a, b) {
+    if (!a || !b) return false;
+    if (a.every !== b.every || Math.abs((a.shift || 0) - (b.shift || 0)) > 0.0005 || Math.abs(a.bpm - b.bpm) > 0.01 || a.phase !== b.phase || a.beats.length !== b.beats.length || a.cuts.length !== b.cuts.length) return false;
+    for (var i = 0; i < a.beats.length; i++) if (Math.abs(a.beats[i] - b.beats[i]) > 0.0005) return false;
+    for (i = 0; i < a.cuts.length; i++) if (Math.abs(a.cuts[i].t - b.cuts[i].t) > 0.0005 || !!a.cuts[i].manual !== !!b.cuts[i].manual) return false;
+    return true;
+  }
+  function summary(s) {
+    var d = new Date(s.saved), m = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    var date = isNaN(d) ? "" : m[d.getMonth()] + " " + d.getDate() + ", " + d.getFullYear();
+    var bpm = Math.abs(s.bpm - Math.round(s.bpm)) < 0.35 ? String(Math.round(s.bpm)) : s.bpm.toFixed(1);
+    return [date, bpm + " BPM", s.cuts.length + " cuts"].concat(s.manual ? ["edited by hand"] : []).filter(Boolean).join(" \u00b7 ");
+  }
+
+  function createStore(fs, path, dir) {
+    function file(key, prev) { return path.join(dir, key + (prev ? ".prev" : "") + ".json"); }
+    function readOne(f) { try { var s = JSON.parse(fs.readFileSync(f, "utf8").replace(/^\uFEFF/, "")); return valid(s) ? s : null; } catch (e) { return null; } }
+    return {
+      dir: dir,
+      load: function (key) { if (!/^[0-9a-f]{32}$/.test(String(key))) return null; return readOne(file(key)); },
+      loadPrevious: function (key) { if (!/^[0-9a-f]{32}$/.test(String(key))) return null; return readOne(file(key, true)); },
+      save: function (key, s) {
+        if (!/^[0-9a-f]{32}$/.test(String(key)) || !valid(s)) return false;
+        try {
+          fs.mkdirSync(dir, { recursive: true });
+          var f = file(key), cur = readOne(f);
+          if (cur && same(cur, s)) return true;                          // nothing new: keep the date and the previous one
+          if (cur) { var p = file(key, true); fs.writeFileSync(p + ".tmp", JSON.stringify(cur)); fs.renameSync(p + ".tmp", p); }
+          fs.writeFileSync(f + ".tmp", JSON.stringify(s)); fs.renameSync(f + ".tmp", f);
+          return true;
+        } catch (e) { return false; }
+      }
+    };
+  }
+  return { FORMAT: FORMAT, keyOf: keyOf, pack: pack, unpack: unpack, valid: valid, same: same, summary: summary, createStore: createStore, sha256Hex: sha256Hex };
+});

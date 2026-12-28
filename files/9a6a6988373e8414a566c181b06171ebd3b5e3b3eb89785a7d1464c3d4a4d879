@@ -1,0 +1,166 @@
+// M6 Vortex - Beat Sync: the Premiere side (ExtendScript, ES3). Loaded by $._M6V_.loadBeat().
+// The panel does all the analysis and time maths (js/beat_engine.js); this file only reads the song clip
+// and acts on the timeline with times the panel has already mapped to the sequence and snapped to frames.
+//
+// Documented Premiere Pro ExtendScript DOM:
+//   app.project.activeSequence, Sequence.sequenceID / timebase / getPlayerPosition / markers / videoTracks / audioTracks
+//   Track.clips / Track.isLocked / Track.overwriteClip(projectItem, seconds)
+//   TrackItem.isSelected / start / end / inPoint / outPoint / projectItem / getSpeed / isSpeedReversed / mediaType
+//   ProjectItem.getMediaPath / isSequence / isOffline, app.getCurrentProjectViewSelection()
+//   MarkerCollection.createMarker / getFirstMarker / getNextMarker / deleteMarker, Marker.name / comments / setColorByIndex
+// *** UNDOCUMENTED *** only in cutOnBeats: the QE DOM razor (app.enableQE, qe.project.getActiveSequence,
+//   QETrack.razor(timecode)). The documented DOM has no way to cut a clip. It is used only on the tracks of the
+//   clips the user selected, only at times inside those clips, and the result is counted with the documented DOM.
+// Undo: Premiere records every marker, placed clip and cut as its own step (the documented DOM has no undo group),
+//   so Edit > Undo takes them back one at a time. "Clear M6 markers" removes all our markers in one press.
+// Every entry point returns a JSON string and never throws into the panel.
+
+if (typeof $._M6V_ === "undefined") { $._M6V_ = {}; }
+$._M6V_.beat = {};
+$._M6V_.beat.TAG = "M6 Beat Sync";
+
+$._M6V_.beat.J = function (o) { return $._M6V_.json(o); };
+$._M6V_.beat.parse = function (s) { return eval("(" + s + ")"); };   // our own JSON from the panel
+$._M6V_.beat.seq = function (wantId) {
+    var seq = app.project ? app.project.activeSequence : null;
+    if (!seq) throw new Error("Open a sequence first.");
+    if (wantId && String(seq.sequenceID) !== String(wantId)) throw new Error("The active sequence changed. Press Analyze again.");
+    return seq;
+};
+$._M6V_.beat.err = function (e) { return $._M6V_.beat.J({ ok: false, error: (e && e.message) ? e.message : String(e) }); };
+$._M6V_.beat.trackOf = function (tracks, clip) {
+    for (var t = 0; t < tracks.numTracks; t++) { var cs = tracks[t].clips; for (var k = 0; k < cs.numItems; k++) if (cs[k] === clip || (String(cs[k].start.ticks) === String(clip.start.ticks) && cs[k].name === clip.name)) return t; }
+    return -1;
+};
+
+// The selected AUDIO clip of the active sequence (the song).
+$._M6V_.beat.song = function () {
+    try {
+        var B = $._M6V_.beat, seq = B.seq(null), found = null, count = 0, t, k;
+        for (t = 0; t < seq.audioTracks.numTracks; t++) {
+            var cs = seq.audioTracks[t].clips;
+            for (k = 0; k < cs.numItems; k++) if (cs[k].isSelected()) { count++; if (!found) found = { clip: cs[k], track: t }; }
+        }
+        if (!found) return B.J({ ok: false, error: "Select the song (an audio clip) on the timeline, then press Analyze." });
+        var c = found.clip, pi = c.projectItem;
+        if (!pi) return B.J({ ok: false, error: "This clip has no media file." });
+        if (typeof pi.isSequence === "function" && pi.isSequence()) return B.J({ ok: false, error: "The selected audio is a nested sequence. Select the song clip itself." });
+        if (typeof pi.isOffline === "function" && pi.isOffline()) return B.J({ ok: false, error: "The song's media is offline. Relink it, then try again." });
+        var speed = null, reversed = false;
+        try { speed = c.getSpeed(); reversed = c.isSpeedReversed() ? true : false; } catch (e1) { speed = null; }
+        if (speed === null || !(speed > 0)) return B.J({ ok: false, error: "Can't read this clip's speed in this Premiere version, so the beats can't be placed safely." });
+        if (reversed) return B.J({ ok: false, error: "The song clip is reversed. Remove the reverse, then try again." });
+        var path = pi.getMediaPath();
+        if (!path) return B.J({ ok: false, error: "This clip has no media file." });
+        return B.J({ ok: true, path: path, name: c.name, track: found.track, selectedCount: count,
+                     start: c.start.seconds, end: c.end.seconds, startTicks: String(c.start.ticks),
+                     inPoint: c.inPoint.seconds, outPoint: c.outPoint.seconds, speed: speed,
+                     ticksPerFrame: String(seq.timebase), sequenceId: String(seq.sequenceID), sequence: seq.name,
+                     playhead: seq.getPlayerPosition().seconds });
+    } catch (e) { return $._M6V_.beat.err(e); }
+};
+
+$._M6V_.beat.playhead = function () {
+    try { var s = $._M6V_.beat.seq(null); return $._M6V_.beat.J({ ok: true, t: s.getPlayerPosition().seconds }); } catch (e) { return $._M6V_.beat.err(e); }
+};
+
+$._M6V_.beat.clearIn = function (seq) {
+    var B = $._M6V_.beat, removed = 0, mk = seq.markers.getFirstMarker(), next;
+    while (mk) {
+        next = seq.markers.getNextMarker(mk);
+        if (String(mk.comments).indexOf(B.TAG) === 0) { seq.markers.deleteMarker(mk); removed++; }
+        mk = next;
+    }
+    return removed;
+};
+
+// job = { sequenceId, times:[seconds on the sequence], kinds:['bar'|'beat'|'hit'|'key'], clearOld }
+$._M6V_.beat.addMarkers = function (jobText) {
+    try {
+        var B = $._M6V_.beat, o = B.parse(jobText), seq = B.seq(o.sequenceId), removed = 0, added = 0, failed = 0;
+        if (o.clearOld) removed = B.clearIn(seq);
+        for (var i = 0; i < o.times.length; i++) {
+            try {
+                var m = seq.markers.createMarker(o.times[i]), kind = o.kinds ? o.kinds[i] : "beat";
+                m.name = kind === "key" ? "Hit" : "";
+                m.comments = B.TAG + " " + kind;
+                if (typeof m.setColorByIndex === "function") m.setColorByIndex(kind === "key" ? 1 : 4, 0);   // 1 red = big hit, 4 yellow = cut
+                added++;
+            } catch (e1) { failed++; }
+        }
+        return B.J({ ok: true, added: added, removed: removed, failed: failed });
+    } catch (e) { return $._M6V_.beat.err(e); }
+};
+
+$._M6V_.beat.clearMarkers = function (seqId) {
+    try { var B = $._M6V_.beat, seq = B.seq(seqId || null); return B.J({ ok: true, removed: B.clearIn(seq) }); } catch (e) { return $._M6V_.beat.err(e); }
+};
+
+$._M6V_.beat.free = function (track, a, z) {
+    if (track.isLocked()) return false;
+    var cs = track.clips;
+    for (var k = 0; k < cs.numItems; k++) if (cs[k].start.seconds < z - 1e-6 && cs[k].end.seconds > a + 1e-6) return false;
+    return true;
+};
+
+// job = { sequenceId, times:[sequence seconds], song:{track, startTicks} }
+// Puts the selected Project-panel items (or else the selected timeline video clips, as new copies) one per cut,
+// starting at the first cut at or after the playhead, on a video track whose same-number audio track is also empty
+// over the whole range. Each clip runs until the next one starts (the next overwrite trims only our own new clip).
+$._M6V_.beat.syncClips = function (jobText) {
+    try {
+        var B = $._M6V_.beat, o = B.parse(jobText), seq = B.seq(o.sequenceId), items = [], i, t, k, from = "project";
+        try { var ps = app.getCurrentProjectViewSelection(); if (ps) for (i = 0; i < ps.length; i++) if (ps[i] && !(typeof ps[i].isSequence === "function" && ps[i].isSequence()) && ps[i].type !== ProjectItemType.BIN) items.push(ps[i]); } catch (e0) {}
+        if (!items.length) {
+            from = "timeline";
+            for (t = 0; t < seq.videoTracks.numTracks; t++) { var vc = seq.videoTracks[t].clips; for (k = 0; k < vc.numItems; k++) if (vc[k].isSelected() && vc[k].projectItem) items.push(vc[k].projectItem); }
+        }
+        if (!items.length) return B.J({ ok: false, error: "Select the clips to sync in the Project panel (or on the timeline), then press Sync clips." });
+        var ph = seq.getPlayerPosition().seconds, times = [];
+        for (i = 0; i < o.times.length; i++) if (o.times[i] >= ph - 1e-6) times.push(o.times[i]);
+        if (!times.length) times = o.times.slice(0);
+        var n = Math.min(items.length, times.length);
+        if (!n) return B.J({ ok: false, error: "There are no yellow lines to sync to." });
+        var a = times[0], z = (n < times.length ? times[n] : times[n - 1]) + 600;   // generous: the last clip keeps its own length
+        var target = -1;
+        for (t = 0; t < seq.videoTracks.numTracks && target < 0; t++) {
+            if (t >= seq.audioTracks.numTracks) break;
+            if (B.free(seq.videoTracks[t], a, z) && B.free(seq.audioTracks[t], a, z)) target = t;
+        }
+        if (target < 0) return B.J({ ok: false, noTrack: true, error: "No empty video track (with its audio track empty too) from the first yellow line on. Add a new track in Premiere, then press Sync clips again. Nothing was changed." });
+        var tr = seq.videoTracks[target], placed = 0;
+        for (i = 0; i < n; i++) { var before = tr.clips.numItems; tr.overwriteClip(items[i], times[i]); if (tr.clips.numItems >= before) placed++; }
+        return B.J({ ok: true, placed: placed, track: "V" + (target + 1), from: from, skipped: items.length - n });
+    } catch (e) { return $._M6V_.beat.err(e); }
+};
+
+// job = { sequenceId, times:[sequence seconds], song:{track, startTicks}, frame: seconds per frame }
+$._M6V_.beat.cutOnBeats = function (jobText) {
+    try {
+        var B = $._M6V_.beat, o = B.parse(jobText), seq = B.seq(o.sequenceId), targets = [], t, k;
+        var groups = [["V", seq.videoTracks], ["A", seq.audioTracks]];
+        for (var g = 0; g < 2; g++) for (t = 0; t < groups[g][1].numTracks; t++) {
+            var tr = groups[g][1][t], cs = tr.clips;
+            for (k = 0; k < cs.numItems; k++) {
+                var c = cs[k]; if (!c.isSelected()) continue;
+                if (o.song && groups[g][0] === "A" && t === o.song.track && String(c.start.ticks) === String(o.song.startTicks)) continue;   // never cut the song
+                if (tr.isLocked()) return B.J({ ok: false, error: "A selected clip is on a locked track (" + groups[g][0] + (t + 1) + "). Unlock it, then try again." });
+                targets.push({ kind: groups[g][0], index: t, track: tr, start: c.start.seconds, end: c.end.seconds });
+            }
+        }
+        if (!targets.length) return B.J({ ok: false, error: "Select the clip to cut on the timeline (not the song), then press Cut on beats." });
+        app.enableQE();
+        if (typeof qe === "undefined" || !qe.project) return B.J({ ok: false, error: "Cutting needs a Premiere feature that isn't available here." });
+        var qs = qe.project.getActiveSequence(), set = seq.getSettings(), cuts = 0, f = Number(o.frame) || 0.04;
+        for (var i = 0; i < targets.length; i++) {
+            var x = targets[i], qt = x.kind === "V" ? qs.getVideoTrackAt(x.index) : qs.getAudioTrackAt(x.index), before = x.track.clips.numItems;
+            for (var j = 0; j < o.times.length; j++) {
+                var at = o.times[j]; if (at <= x.start + f / 2 || at >= x.end - f / 2) continue;
+                var tm = new Time(); tm.seconds = at;
+                qt.razor(tm.getFormatted(set.videoFrameRate, set.videoDisplayFormat));   // *** UNDOCUMENTED (QE) ***
+            }
+            cuts += Math.max(0, x.track.clips.numItems - before);
+        }
+        return B.J({ ok: true, cuts: cuts, clips: targets.length, note: "Linked audio or video of the clip is not cut; select it too if you want it cut." });
+    } catch (e) { return $._M6V_.beat.err(e); }
+};

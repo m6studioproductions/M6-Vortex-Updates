@@ -1,0 +1,78 @@
+/* M6 Vortex - Beat Sync tab */
+.bs { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px 12px; }
+.bs-top, .bs-bottom, .bs-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.bs-grow { flex: 1; }
+.bs-song { font-size: 13px; color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 60%; }
+.bs-song b { color: var(--text); font-weight: 700; }
+.bs-hint { margin: 0; color: var(--muted); font-size: 12.5px; }
+.bs-msg { margin: 0; font-size: 12.5px; color: var(--err); }
+.bs-msg.ok { color: var(--ok); }
+.bs-body { display: flex; flex-direction: column; gap: 10px; }
+.bs-wave { position: relative; height: 166px; background: #120e0f; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; outline: none; }
+.bs-wave canvas { display: block; width: 100%; height: 166px; cursor: pointer; }
+.bs-time { font: 700 17px var(--font-ui, "Segoe UI"); color: #fff; font-variant-numeric: tabular-nums; letter-spacing: .01em; white-space: nowrap; }
+.bs-scroll { position: relative; height: 10px; margin-top: -6px; background: #1a1517; border: 1px solid var(--line); border-radius: 5px; cursor: pointer; }
+.bs-scroll-thumb { position: absolute; top: 1px; bottom: 1px; min-width: 8px; background: #6b5d5f; border-radius: 4px; cursor: grab; }
+.bs-scroll:hover .bs-scroll-thumb, .bs-scroll.drag .bs-scroll-thumb { background: #c4162a; }
+.bs-scroll.drag .bs-scroll-thumb { cursor: grabbing; }
+.bs-scroll-head { position: absolute; top: -1px; bottom: -1px; width: 1px; background: #fff; pointer-events: none; }
+.bs-shift { font-size: 12.5px; color: var(--muted); font-weight: 700; min-width: 62px; font-variant-numeric: tabular-nums; }
+.bs-wave canvas.drag { cursor: ew-resize; }
+.bs-groups { display: flex; gap: 14px; flex-wrap: wrap; }
+.bs-group { display: flex; flex-direction: column; gap: 5px; }
+.bs-label { font-size: 11.5px; color: var(--muted); font-weight: 700; letter-spacing: .02em; }
+.bs-bpm { width: 64px; font: 700 18px var(--font-ui, "Segoe UI"); color: var(--text); background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--radius); padding: 2px 6px; text-align: center; }
+.bs-bpm:focus { border-color: var(--accent-2); outline: none; }
+.bs-modes .btn.sel { background: var(--accent); border-color: var(--accent); color: #fff; }
+.bs-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; border-top: 1px solid var(--line); padding-top: 10px; }
+.bs-card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.bs-card .btn { width: 100%; }
+.bs-card p { margin: 0; font-size: 12px; color: var(--muted); }
+.bs-check { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
+.bs-count { font-size: 12.5px; color: #ffc83d; font-weight: 700; }
+.bs .btn:disabled { opacity: .45; cursor: default; }
+@media (max-width: 560px) { .bs-cards { grid-template-columns: 1fr; } .bs-song { max-width: 100%; order: 3; flex-basis: 100%; } }
+
+/* saved beats for a known song */
+.bs-saved { display: flex; align-items: center; gap: 8px; margin: 6px 0; padding: 7px 10px; background: #4a0b14; border: 1px solid #c4162a; border-radius: 6px; }
+.bs-saved[hidden] { display: none; }
+.bs-saved-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.bs-saved-text b { font-weight: 700; }
+.bs-saved-text small { opacity: 0.8; font-size: 11px; }
+.btn.bs-recover { background: #c4162a; border-color: #c4162a; color: #fff; }
+.btn.bs-recover:hover { background: #e0162a; }
+
+/* song folders: My Songs (this computer) and M6 Songs (from updates) */
+.bs-lib { margin-top: 12px; padding-top: 10px; border-top: 1px solid #2a2a2e; }
+.bs-lib-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.bs-tabs { display: flex; gap: 2px; }
+.bs-tab { background: none; border: 0; border-bottom: 2px solid transparent; color: #aaa; padding: 6px 12px; font: inherit; font-size: 12px; cursor: pointer; border-radius: 4px 4px 0 0; }
+.bs-tab span { opacity: .7; margin-left: 3px; }
+.bs-tab:hover { color: #fff; }
+.bs-tab.sel { background: #4a0b14; color: #fff; border-bottom-color: #c4162a; }
+.bs-lib-search { width: 170px; background: #0e0e10; border: 1px solid #2c2c31; color: #ddd; border-radius: 6px; padding: 5px 8px; font: inherit; font-size: 12px; }
+.bs-lib-list { max-height: 240px; overflow-y: auto; border: 1px solid #222226; border-radius: 6px; }
+.bs-lib-row { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-bottom: 1px solid #1d1d21; font-size: 12px; }
+.bs-lib-row:last-child { border-bottom: 0; }
+.bs-lib-row:hover { background: #1a1a1e; }
+.bs-lib-row svg { flex: none; width: 14px; height: 14px; fill: #e0162a; }
+.bs-lib-name { font-weight: 700; color: #eee; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bs-lib-meta { color: #999; white-space: nowrap; }
+.bs-lib-new { color: #ff6a78; font-weight: 700; }
+.bs-lib-sent { font-size: 10px; padding: 1px 6px; border-radius: 9px; border: 1px solid #d8a428; color: #f0c04a; white-space: nowrap; }
+.bs-lib-row .btn { padding: 3px 12px; font-size: 11px; }
+.bs-lib-row .btn.bs-use { background: #c4162a; border-color: #c4162a; color: #fff; }
+.bs-lib-empty { padding: 12px 10px; color: #888; font-size: 12px; }
+.bs-lib-note { margin: 6px 2px 0; color: #888; font-size: 11px; }
+.bs-menu { position: fixed; z-index: 50; min-width: 150px; background: #1b1b1f; border: 1px solid #333; border-radius: 6px; padding: 4px 0; box-shadow: 0 6px 18px rgba(0,0,0,.5); }
+.bs-menu[hidden] { display: none; }
+.bs-menu button { display: block; width: 100%; text-align: left; background: none; border: 0; color: #ddd; padding: 6px 12px; font: inherit; font-size: 12px; cursor: pointer; }
+.bs-menu button:hover { background: #4a0b14; color: #fff; }
+.bs-dlg { position: fixed; inset: 0; z-index: 60; background: rgba(0,0,0,.55); display: flex; align-items: center; justify-content: center; }
+.bs-dlg[hidden] { display: none; }
+.bs-dlg-box { width: 340px; max-width: 90vw; background: #17171a; border: 1px solid #c4162a; border-radius: 8px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+.bs-dlg-box p { margin: 0; color: #bbb; font-size: 12px; }
+.bs-dlg-box p:empty { display: none; }
+.bs-dlg-box input { background: #0e0e10; border: 1px solid #2c2c31; color: #eee; border-radius: 6px; padding: 6px 8px; font: inherit; }
+.bs-dlg-btns { display: flex; justify-content: flex-end; gap: 8px; }
+.bs-lib-old { font-size: 10px; padding: 1px 6px; border-radius: 9px; border: 1px solid #6b5d5f; color: #b8aaac; white-space: nowrap; }

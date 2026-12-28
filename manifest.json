@@ -1,15 +1,20 @@
 {
  "schema": 1,
  "product": "M6 Vortex",
- "version": "3.1.2",
+ "version": "3.2.0",
  "requires": "3.1.1",
- "notes": "8 new M6 sounds in Library.",
- "created": "2026-12-27T00:35:07.956Z",
+ "notes": "New: Beat Sync. Finds the beats in your song and adds markers or cuts on them. Save your songs with their beats in My Songs.",
+ "created": "2026-12-28T23:22:40.683Z",
  "files": [
   {
    "path": "panel/catalog/effects.json",
    "size": 879875,
-   "sha256": "3785df930c080c35b5e60bac2fff5704aab725223d32fcd925aac8937383005a"
+   "sha256": "8ad610e1a2a3bc10f8b47b19e5b2601a2a63b3becf0b9c1fa6822e64a8f1b460"
+  },
+  {
+   "path": "panel/css/beatsync.css",
+   "size": 6707,
+   "sha256": "0935f3e4ccfb9f3ac73fad33d787f66b583303a6e9619f866e6ad427ed6ff9be"
   },
   {
    "path": "panel/css/library.css",
@@ -19,12 +24,32 @@
   {
    "path": "panel/CSXS/manifest.xml",
    "size": 1793,
-   "sha256": "973269d744b7579fd9f21f2b397c443b56c0f36d45bd9fdbd3eb3bb7ca1c5399"
+   "sha256": "64c93c7efe554d58bd5bc74a895c132a1de147381ea10782e288e37293721c05"
   },
   {
    "path": "panel/index.html",
-   "size": 13725,
-   "sha256": "665ad3b38d5c0d630e0a0894f489f7065c057c37c83954881a6a809c9a2575b6"
+   "size": 19160,
+   "sha256": "d7563309baabec7009214d66e7bb451773418d5543768a5157e6748d79245ce8"
+  },
+  {
+   "path": "panel/js/beatsave.js",
+   "size": 6098,
+   "sha256": "c1c5afb4451792de0f791696d29f4ec67b5004b0ed806dafc58881ed3ba418d1"
+  },
+  {
+   "path": "panel/js/beatsync_ui.js",
+   "size": 44976,
+   "sha256": "f5e111e742e97394a7cd7950bdc289030e0d72c9d52eab2379e15841b6d5b751"
+  },
+  {
+   "path": "panel/js/beat_engine.js",
+   "size": 65354,
+   "sha256": "b21c8a3885da687beca1194cca6c92b08c9ab1e49dc338e15a451cbb7eb99132"
+  },
+  {
+   "path": "panel/js/main.js",
+   "size": 27838,
+   "sha256": "b7329e22740a377c5f82c1f5ef8bb8f2c7c2df211120ad856b031a06c7e096a7"
   },
   {
    "path": "panel/js/medialib_core.js",
@@ -35,6 +60,26 @@
    "path": "panel/js/medialib_ui.js",
    "size": 50676,
    "sha256": "96e639aee21dbcf2438a92eb2bf45f9d72828ec5fd60a89295f8159b0efb772d"
+  },
+  {
+   "path": "panel/js/songlib.js",
+   "size": 6780,
+   "sha256": "7992a38a306f910bbb05c36f985cbf4f92f49226160529a1e5513a438d555709"
+  },
+  {
+   "path": "panel/js/songprint.js",
+   "size": 8291,
+   "sha256": "17f844fc56d7c7e8a643f77ccc5613bb6ec86549a6f5d52816ab5b0473ab40aa"
+  },
+  {
+   "path": "panel/jsx/beatsync.jsx",
+   "size": 11536,
+   "sha256": "9a6a6988373e8414a566c181b06171ebd3b5e3b3eb89785a7d1464c3d4a4d879"
+  },
+  {
+   "path": "panel/jsx/host.jsx",
+   "size": 3289,
+   "sha256": "88eee57fbf46228ef7e1e7ed7efc4ffabef8012112bc7b5bd438a95771205cd1"
   },
   {
    "path": "panel/sounds/index.json",

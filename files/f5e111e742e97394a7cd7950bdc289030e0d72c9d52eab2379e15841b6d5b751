@@ -1,0 +1,571 @@
+/* M6 Vortex - Beat Sync tab (UI only). Engine: js/beat_engine.js. Premiere side: jsx/beatsync.jsx.
+ * Keys (only while this tab is showing AND the panel has focus, never while typing in the tempo box):
+ *   D / Delete remove the selected yellow line, Ctrl+Z undo, Ctrl+Shift+Z redo, Space play/stop,
+ *   M add a line at the playhead, Left/Right move the selected line one frame,
+ *   Up = next beat, Down = previous beat (grey ticks and yellow lines are all stops).
+ * The keys are asked for with CSInterface.registerKeyEventsInterest (documented CEP) when the tab shows and the
+ * panel gets focus, and given back (empty list) when the tab hides or the panel loses focus.
+ */
+(function (global) {
+  "use strict";
+  var E = global.M6BeatEngine, B = global.M6Bridge || {}, SV = global.M6BeatSave, SL = global.M6SongLib;
+  var doc = global.document, $ = function (id) { return doc.getElementById(id); };
+  var KEYS = [{ keyCode: 68 }, { keyCode: 46 }, { keyCode: 32 }, { keyCode: 77 }, { keyCode: 37 }, { keyCode: 39 }, { keyCode: 38 }, { keyCode: 40 },
+              { keyCode: 90, ctrlKey: true }, { keyCode: 90, ctrlKey: true, shiftKey: true },
+              { keyCode: 18 }, { keyCode: 18, altKey: true }];   // Alt: held for Alt + wheel zoom, so it must not reach Premiere's menu bar
+  var RELEASE = [{ keyCode: 135 }];
+  var cs = null; try { if (global.__adobe_cep__ && global.CSInterface) cs = new global.CSInterface(); } catch (e) { cs = null; }
+  var S = { shown: false, focus: true, keysOn: false, song: null, base: null, A: null, every: "smart", cuts: [], manual: false, sel: -1,
+            undo: [], redo: [], peaks: null, peakRate: 200, view: { a: 0, z: 1 }, playhead: 0, playing: false, taps: [], busy: false, shift: 0 };
+  var hostLoaded = null;
+
+  // ---------- host ----------
+  function host(call) {
+    if (!B.evalRaw) return Promise.resolve({ ok: false, error: "Not running inside Premiere Pro." });
+    if (!hostLoaded) {
+      var root = cs ? cs.getSystemPath(global.SystemPath.EXTENSION).replace(/\\/g, "/") : "";
+      hostLoaded = B.evalRaw("$._M6V_.loadBeat(" + JSON.stringify(root) + ")").then(function (r) { if (!r || !r.ok) hostLoaded = null; return r; });
+    }
+    return hostLoaded.then(function (r) { return r && r.ok ? B.evalRaw(call) : (r || { ok: false, error: "Could not load the Beat Sync script." }); });
+  }
+  function job(o) { return JSON.stringify(JSON.stringify(o)); }
+
+  // ---------- keys (scoped) ----------
+  function setKeys(on) {
+    on = !!on; if (on === S.keysOn) return; S.keysOn = on;
+    // CEP rejects an empty list ("No valid KeyEventItem(s)"), so the keys are given back by asking for F24 only.
+    try { if (cs && cs.registerKeyEventsInterest) cs.registerKeyEventsInterest(JSON.stringify(on ? KEYS : RELEASE)); } catch (e) {}
+  }
+  function updateKeys() { setKeys(S.shown && S.focus && !!S.A); }
+  global.addEventListener("focus", function () { S.focus = true; updateKeys(); });
+  global.addEventListener("blur", function () { S.focus = false; updateKeys(); });
+
+  // ---------- messages ----------
+  function msg(text, ok) { var m = $("bsMsg"); m.hidden = !text; m.textContent = text || ""; m.className = "bs-msg" + (ok ? " ok" : ""); }
+  function fmtBpm(b) { var r = Math.round(b); return String(Math.abs(b - r) < 0.35 ? r : Math.round(b * 10) / 10); }
+  function fmtTime(t) { t = Math.max(0, t || 0); var m = Math.floor(t / 60), sec = t - m * 60; return m + ":" + (sec < 10 ? "0" : "") + sec.toFixed(2); }
+  function showTime() { var el = $("bsTime"); if (!el || !S.A) return; el.textContent = fmtTime(S.playhead) + " / " + fmtDur(S.A.dur); }
+  function fmtDur(s) { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2); }
+
+  // ---------- time helpers (song seconds <-> sequence frames) ----------
+  function frameSong() { return S.song ? E.frameDur(S.song.ticksPerFrame) * (S.song.speed || 1) : 0.04; }
+  function snapSong(t) {
+    if (!$("bsSnap").checked || !S.song) return t;
+    var sg = S.song, seqT = E.snap([sg.start + (t - sg.inPoint) / sg.speed], sg.ticksPerFrame)[0];
+    return sg.inPoint + (seqT - sg.start) * sg.speed;
+  }
+  function inClip(t) { return S.song && t >= S.song.inPoint - 1e-6 && t <= S.song.outPoint + 1e-6; }
+  function liveCuts() { return S.cuts.filter(function (c) { return inClip(c.t); }); }
+  function seqTimes() {
+    var c = liveCuts(), ts = E.toSequence(c.map(function (x) { return x.t; }), S.song);
+    if ($("bsSnap").checked) ts = E.snap(ts, S.song.ticksPerFrame);
+    var out = [], kinds = [];
+    ts.forEach(function (t, i) { if (!out.length || Math.abs(t - out[out.length - 1]) > 1e-6) { out.push(t); kinds.push(c[i].kind); } });
+    return { times: out, kinds: kinds };
+  }
+
+  // ---------- state + undo ----------
+  function snapshot() { return { A: S.A, every: S.every, cuts: S.cuts.map(function (c) { return { t: c.t, kind: c.kind, manual: c.manual }; }), manual: S.manual, sel: S.sel, shift: S.shift }; }
+  function restore(s) { S.A = s.A; S.every = s.every; S.cuts = s.cuts; S.manual = s.manual; S.sel = s.sel; S.shift = s.shift || 0; refresh(); }
+  function change(fn) { S.undo.push(snapshot()); if (S.undo.length > 200) S.undo.shift(); S.redo = []; fn(); refresh(); edited(); }
+  function undo() { if (!S.undo.length) return; S.redo.push(snapshot()); restore(S.undo.pop()); edited(); }
+  function redo() { if (!S.redo.length) return; S.undo.push(snapshot()); restore(S.redo.pop()); edited(); }
+
+  // ---------- saved beats per song (beatsave.js) ----------
+  // Saved after every edit (debounced). When a song that has a different save is analyzed, nothing is written until
+  // the user edits or uses an action button, so Cancel never loses the old work; the store also keeps one previous.
+  var store = null, saveTimer = 0;
+  function getStore() {
+    if (store || !SV || !B.hasNode || typeof global.require !== "function") return store;
+    try { var path = global.require("path"); store = SV.createStore(global.require("fs"), path, path.join(global.process.env.APPDATA, "M6Vortex", "beat_saves")); } catch (e) { store = null; }
+    return store;
+  }
+  function songKey(bytes) { try { return SV && B.hasNode && typeof global.require === "function" ? SV.keyOf(global.require("crypto"), bytes) : null; } catch (e) { return null; } }
+  function packNow() { return SV.pack({ A: S.A, every: S.every, cuts: S.cuts, manual: S.manual, name: S.song && S.song.name, sensitivity: 50, shift: S.shift }); }
+  function saveSoon(now) {
+    if (!S.saveArmed || !S.key || !S.A || !getStore()) return;
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(function () { saveTimer = 0; try { getStore().save(S.key, packNow()); } catch (e) {} }, now ? 0 : 800);
+  }
+  function edited() { S.saveArmed = true; showSaved(null); showM6(null); saveSoon(); }
+  function showSaved(s) {
+    var bar = $("bsSaved"); if (!bar) return; S.savedState = s; bar.hidden = !s;
+    if (s) $("bsSavedInfo").textContent = SV.summary(s);
+  }
+  // beats made by an older Beat Sync and never edited by hand: the new analysis is better, so it wins
+  function older(st) { return !!st && !st.manual && (st.engine || 0) < ((S.A && S.A.version) || 0); }
+  function afterAnalyze() {
+    S.saveArmed = false; showSaved(null);
+    var st = S.key && getStore() ? getStore().load(S.key) : null, cur = null;
+    if (older(st)) st = null;   // no Recover for it: the next save replaces it (the store keeps it as the previous one)
+    try { cur = packNow(); } catch (e) { cur = null; }
+    showM6(null);
+    if (st && cur && !SV.same(st, cur)) { showSaved(st); return; }   // ask: Recover or Cancel (own work first: never two bars)
+    S.saveArmed = true; saveSoon();
+    if (!st) findM6();
+  }
+  function recoverSaved() {
+    var s = S.savedState; if (!s || !S.A) return;
+    change(function () { var u = SV.unpack(s, S.A); S.A = u.A; S.every = u.every; S.cuts = u.cuts; S.manual = u.manual; S.shift = u.shift; S.sel = -1; });
+    msg("Recovered your saved beats. Ctrl+Z goes back to the new analysis.", true);
+  }
+  // ---------- song folders (songlib.js): My Songs on this computer, M6 Songs from updates ----------
+  var lib = { tab: "my", my: null, m6: null, out: null, owner: false, items: { my: [], m6: [] }, menuFor: null };
+  function node(m) { try { return B.hasNode && typeof global.require === "function" ? global.require(m) : null; } catch (e) { return null; } }
+  function panelDir() { try { var p = decodeURIComponent(new URL(".", global.location.href).pathname); return /^\/[A-Za-z]:/.test(p) ? p.slice(1) : p; } catch (e) { return ""; } }
+  function libInit() {
+    var fs = node("fs"), path = node("path"), os = node("os"); if (!SL || !fs || !path) return false;
+    var data = path.join(global.process.env.APPDATA || "", "M6Vortex");
+    lib.my = SL.folder(fs, path, path.join(data, "my_songs"));
+    lib.m6 = SL.folder(fs, path, path.join(panelDir(), "songs"), true);
+    lib.owner = !!os && SL.isOwner(fs, path, os.homedir());
+    if (lib.owner) lib.out = SL.folder(fs, path, path.join(data, "m6_songs_outbox"));
+    return true;
+  }
+  function libLoad() {
+    if (!lib.my && !libInit()) { lib.items = { my: [], m6: [] }; libDraw(); return; }
+    var shipped = lib.m6.list(), m6 = shipped;
+    // on the owner's PC, M6 Songs shows what the NEXT update will hold: marked songs at once ("Waiting for update"),
+    // shipped songs that were taken off ("Leaves with update"). Clients only ever see the shipped folder.
+    if (lib.owner && lib.out) {
+      var marked = lib.out.list(), inOut = {}, inShip = {};
+      marked.forEach(function (e) { inOut[e.id] = e; }); shipped.forEach(function (e) { inShip[e.id] = true; });
+      m6 = shipped.map(function (e) { return inOut[e.id] ? Object.assign({}, inOut[e.id], { tag: inOut[e.id].saved !== e.saved || inOut[e.id].name !== e.name ? "Changes with update" : "" }) : Object.assign({}, e, { tag: "Leaves with update" }); })
+        .concat(marked.filter(function (e) { return !inShip[e.id]; }).map(function (e) { return Object.assign({}, e, { tag: "Waiting for update" }); }));
+      m6.sort(function (a, b) { return String(b.saved).localeCompare(String(a.saved)); });
+    }
+    lib.items = { my: lib.my.list(), m6: m6 };
+    libDraw();
+  }
+  var NOTE = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11 1.5v8.6a2.4 2.4 0 1 1-1.4-2.2V4.4L6 5.3v6.8a2.4 2.4 0 1 1-1.4-2.2V3.2z"/></svg>';
+  function esc(t) { return String(t).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+  function fmtDate(iso) { var d = new Date(iso), m = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]; return isNaN(d) ? "" : m[d.getMonth()] + " " + d.getDate() + ", " + d.getFullYear(); }
+  function libDraw() {
+    var box = $("bsLibList"); if (!box) return;
+    $("bsMyN").textContent = lib.items.my.length; $("bsM6N").textContent = lib.items.m6.length;
+    Array.prototype.forEach.call(doc.querySelectorAll(".bs-tab"), function (b) { var on = b.getAttribute("data-lib") === lib.tab; b.classList.toggle("sel", on); b.setAttribute("aria-selected", on); });
+    var q = ($("bsLibSearch").value || "").trim().toLowerCase(), list = lib.items[lib.tab].filter(function (e) { return !q || e.name.toLowerCase().indexOf(q) >= 0; });
+    var sent = {}; if (lib.out && lib.tab === "my") lib.out.list().forEach(function (e) { sent[e.id] = true; });
+    if (!list.length) box.innerHTML = '<div class="bs-lib-empty">' + (q ? "No song matches \u201c" + esc(q) + "\u201d." : lib.tab === "my" ? "No saved songs yet. Analyze a song, then press Save this song." : "No M6 songs yet. They arrive with updates.") + "</div>";
+    else box.innerHTML = list.map(function (e) {
+      var isNew = lib.tab === "m6" && !e.tag && Date.now() - new Date(e.saved).getTime() < 30 * 864e5;
+      return '<div class="bs-lib-row" data-id="' + e.id + '">' + NOTE + '<span class="bs-lib-name" title="' + esc(e.name) + '">' + esc(e.name) + "</span>" +
+        (older(e.state) || (!S.A && !e.state.manual && (e.state.engine || 0) < 4) ? '<span class="bs-lib-old" title="Made by an older Beat Sync. Use it to get the new lines, then Save this song.">Older beats</span>' : "") +
+        (sent[e.id] ? '<span class="bs-lib-sent">Sent to clients</span>' : "") + (e.tag ? '<span class="bs-lib-sent">' + esc(e.tag) + "</span>" : "") +
+        '<span class="bs-lib-meta">' + (Math.abs(e.state.bpm - Math.round(e.state.bpm)) < 0.35 ? Math.round(e.state.bpm) : e.state.bpm.toFixed(1)) + " BPM</span>" +
+        '<span class="bs-lib-meta">' + e.state.cuts.length + " cuts</span>" +
+        (isNew ? '<span class="bs-lib-new">New</span>' : '<span class="bs-lib-meta">' + fmtDate(e.saved) + "</span>") +
+        '<button class="btn bs-use" data-act="use">Use</button>' + (lib.tab === "my" ? '<button class="btn" data-act="delete">Delete</button>' : "") + "</div>";
+    }).join("");
+    $("bsLibNote").textContent = lib.tab === "my" ? "Saved on this computer only. Updates never change this folder." : "Beats made by M6 Studio. New songs arrive with updates. The song file is not included.";
+    $("bsSaveSong").disabled = !S.A || !lib.my;
+  }
+  function entryOf(id) { var kind = lib.tab; return lib.items[kind].filter(function (e) { return e.id === id; })[0] || null; }
+  // put a saved entry on the analysed song (or analyse the selected one first)
+  function useEntry(e, from) {
+    var go = function () {
+      if (!S.A) return;
+      var f = SL.fit(e, S.A, S.key); if (!f.ok) { msg(f.reason); return; }
+      if (older(e.state)) {   // not edited by hand and made by an older Beat Sync: keep the new lines, in its cut mode
+        change(function () { S.every = e.state.every === "smart" ? "smart" : Number(e.state.every) || "smart"; regen(); });
+        showSaved(null); showM6(null);
+        msg("\u201c" + e.name + "\u201d was made by an older Beat Sync, so the new analysis is used (it follows the song better). Save this song to keep it.", true);
+        return;
+      }
+      change(function () { var u = SV.unpack(SL.shiftState(e.state, f.shift, S.A.dur), S.A); S.A = u.A; S.every = u.every; S.cuts = u.cuts; S.manual = u.manual; S.shift = u.shift; S.sel = -1; });
+      showSaved(null); showM6(null);
+      msg("Using \u201c" + e.name + "\u201d from " + from + (f.exact ? "." : ", lined up by its sound" + (Math.abs(f.shift) >= 0.005 ? " (" + (f.shift > 0 ? "+" : "") + f.shift.toFixed(2) + " s)" : "") + ".") + " Ctrl+Z goes back.", true);
+    };
+    if (S.A) go(); else { msg("Analyzing the selected song first…", true); analyze().then(function () { if (S.A) go(); }); }
+  }
+  function saveSong() {
+    if (!S.A || !lib.my) return;
+    var same = lib.items.my.filter(function (e) { return S.key && e.key === S.key; })[0];
+    ask({ title: "Save this song", text: same ? "This song is in My Songs; saving updates it." : "", value: same ? same.name : SL.cleanName(S.song && S.song.name), yes: "Save" }, function (name) {
+      var crypto = node("crypto"); if (!crypto) return;
+      var e = SL.makeEntry({ id: same ? same.id : SL.newId(crypto), kind: "my", name: name, key: S.key, fp: S.A.fp, state: packNow() });
+      if (!lib.my.put(e)) { msg("Could not save the song."); return; }
+      if (lib.out && lib.out.get(e.id)) lib.out.put(SL.forClients(e));   // already sent: the clients get the new beats
+      lib.tab = "my"; libLoad(); msg((same ? "Updated \u201c" : "Saved \u201c") + e.name + "\u201d in My Songs.", true);
+    });
+  }
+  function ask(o, done) {
+    var d = $("bsDlg"), inp = $("bsDlgIn"), yes = $("bsDlgYes"), no = $("bsDlgNo");
+    $("bsDlgTitle").textContent = o.title; $("bsDlgText").textContent = o.text || ""; yes.textContent = o.yes || "OK";
+    inp.hidden = o.value == null; inp.value = o.value == null ? "" : o.value; d.hidden = false;
+    var close = function () { d.hidden = true; yes.onclick = no.onclick = inp.onkeydown = null; };
+    yes.onclick = function () { var v = inp.value.trim(); if (o.value != null && !v) { inp.focus(); return; } close(); done(o.value == null ? true : v); };
+    no.onclick = close; inp.onkeydown = function (ev) { if (ev.key === "Enter") yes.onclick(); else if (ev.key === "Escape") close(); };
+    setTimeout(function () { (o.value == null ? yes : inp).focus(); if (o.value != null) inp.select(); }, 0);
+  }
+  function delSong(e) {
+    ask({ title: "Delete \u201c" + e.name + "\u201d?", text: "It is removed from My Songs on this computer. This can't be undone.", yes: "Delete" }, function () {
+      lib.my.remove(e.id); if (lib.out) lib.out.remove(e.id); libLoad(); msg("Deleted \u201c" + e.name + "\u201d.", true);
+    });
+  }
+  function menu(ev, e) {
+    var m = $("bsMenu"), items = [["Rename", function () { ask({ title: "Rename", value: e.name, yes: "Rename" }, function (n) { e.name = SL.cleanName(n); lib.my.put(e); if (lib.out && lib.out.get(e.id)) lib.out.put(SL.forClients(e)); libLoad(); }); }],
+                                   ["Delete", function () { delSong(e); }]];
+    if (lib.owner && lib.out) items.push(lib.out.get(e.id) ? ["Remove from clients", function () { var was = !!lib.m6.get(e.id); lib.out.remove(e.id); libLoad(); msg(was ? "Clients keep \u201c" + e.name + "\u201d until the next update, which takes it out of M6 Songs." : "Removed from M6 Songs. Clients will not get it.", true); }]
+                                                           : ["Send to clients", function () { lib.out.put(SL.forClients(e)); libLoad(); msg("Added to M6 Songs. Clients get it with the next update.", true); }]);
+    m.innerHTML = items.map(function (it, i) { return '<button data-i="' + i + '">' + it[0] + "</button>"; }).join("");
+    m.hidden = false; m.style.left = Math.min(ev.clientX, global.innerWidth - 170) + "px"; m.style.top = Math.min(ev.clientY, global.innerHeight - 30 * items.length - 10) + "px";
+    m.onclick = function (x) { var b = x.target.closest("button"); m.hidden = true; if (b) items[+b.getAttribute("data-i")][1](); };
+  }
+  // after Analyze: does M6 Studio have this song?
+  function showM6(e) { var bar = $("bsM6Bar"); if (!bar) return; S.m6Entry = e; bar.hidden = !e; if (e) $("bsM6Info").textContent = (Math.abs(e.state.bpm - Math.round(e.state.bpm)) < 0.35 ? Math.round(e.state.bpm) : e.state.bpm.toFixed(1)) + " BPM \u00b7 " + e.state.cuts.length + " cuts"; }
+  function findM6() {
+    if (!lib.m6 || !S.A) return; var A = S.A;
+    var hit = lib.items.m6.filter(function (e) {
+      if (S.key && e.key === S.key) return true;
+      var r = e.state.bpm / A.bpm, d = e.fp ? e.fp.dur / A.dur : 0; if (Math.abs(r - 1) > 0.03 || d < 0.6 || d > 1.7) return false;
+      return SL.fit(e, A, null).ok;
+    }).filter(function (e) { return !older(e.state); })[0];
+    if (hit) showM6(hit);
+  }
+
+  function shiftA(A, d) {
+    if (!d) return A;
+    return Object.assign({}, A, { beats: A.beats.map(function (t) { return t + d; }),
+      downbeats: A.downbeats ? A.downbeats.map(function (x) { return { start: x.start === -Infinity ? -Infinity : x.start + d, at: x.at + d }; }) : A.downbeats });
+  }
+  function regen() {
+    var d = S.shift || 0;
+    S.cuts = E.cuts(shiftA(S.A, -d), { every: S.every, sensitivity: 50 }).map(function (c) { return { t: c.t + d, kind: c.kind }; }); S.manual = false; S.sel = -1;
+  }
+  // "Shift all": every line and grey tick one frame earlier or later (for a song that sounds early or late in Premiere)
+  function shiftAll(dir) {
+    if (!S.A) return; var d = dir * frameSong();
+    change(function () {
+      S.A = shiftA(S.A, d); S.cuts = S.cuts.map(function (c) { return Object.assign({}, c, { t: c.t + d }); }); S.shift = (S.shift || 0) + d;
+      if (S.sel >= 0) seek(S.cuts[S.sel].t);
+    });
+  }
+  function shiftFrames() { var f = frameSong(); return f ? Math.round((S.shift || 0) / f) : 0; }
+  function setA(A) { S.A = A; regen(); }
+
+  // ---------- analyze ----------
+  function fileUrl(p) { return /^https?:/i.test(p) ? p : "file:///" + encodeURI(String(p).replace(/\\/g, "/")).replace(/#/g, "%23").replace(/\?/g, "%3F"); }
+  function readInput(p) {
+    if (B.hasNode && typeof global.require === "function") return global.require("fs").promises.readFile(p).then(function (b) { return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); });
+    return fetch(fileUrl(p)).then(function (r) { if (!r.ok) throw new Error("Could not read the song file."); return r.arrayBuffer(); });
+  }
+  function analyze() {
+    if (S.busy) return Promise.resolve(); S.busy = true; stop(); msg("");
+    var btn = $("bsAnalyze"); btn.disabled = true; btn.textContent = "Reading the song…";
+    return host("$._M6V_.beat.song()").then(function (song) {
+      if (!song || !song.ok) throw new Error((song && song.error) || "Could not read the selection.");
+      song.ticksPerFrame = Number(song.ticksPerFrame); S.song = song;
+      return Promise.resolve(readInput(song.path)).then(function (ab) { S.bytes = ab; S.buf = null; S.key = songKey(ab); return E.decode(ab.slice(0)); }).then(function (d) {
+        S.peaks = peaksOf(d.mono, d.sr);
+        return E.analyze(d.mono, d.sr, function (p, m) { btn.textContent = m + "… " + Math.round(p) + "%"; });
+      });
+    }).then(function (A) {
+      S.base = A; S.undo = []; S.redo = []; S.every = "smart"; S.shift = 0; setA(A);   // Smart (follows the energy) by default, as in the approved design
+      S.view = { a: S.song.inPoint, z: Math.min(A.dur, S.song.outPoint) }; S.playhead = S.song.inPoint;
+      setupAudio();
+      $("bsSongName").textContent = S.song.name; $("bsSongDur").textContent = fmtDur((S.song.outPoint - S.song.inPoint) / S.song.speed) + (S.song.speed !== 1 ? " · speed " + Math.round(S.song.speed * 100) + "%" : "");
+      $("bsSong").hidden = false; $("bsHint").hidden = true; $("bsBody").hidden = false;
+      if (A.confidence != null && A.confidence < 0.35) msg("Low confidence: play it with clicks and check the lines. If they are off, use Tap, Half or Double.", true);
+      else if (S.song.selectedCount > 1) msg("More than one audio clip was selected; the first one was analyzed.", true);
+      refresh(); updateKeys(); afterAnalyze(); libDraw();
+    }).catch(function (e) { msg(e && e.message ? e.message : String(e)); })
+      .then(function () { S.busy = false; btn.disabled = false; btn.textContent = "Analyze selected song"; });
+  }
+  function peaksOf(mono, sr) {
+    var step = Math.max(1, Math.round(sr / S.peakRate)), n = Math.ceil(mono.length / step), p = new Float32Array(n);
+    for (var i = 0; i < n; i++) { var m = 0, e = Math.min(mono.length, (i + 1) * step); for (var k = i * step; k < e; k++) { var v = mono[k] < 0 ? -mono[k] : mono[k]; if (v > m) m = v; } p[i] = m; }
+    var mx = 0; for (i = 0; i < n; i++) if (p[i] > mx) mx = p[i]; if (mx > 0) for (i = 0; i < n; i++) p[i] /= mx;
+    S.peakRate = sr / step; return p;
+  }
+
+  // ---------- playback with clicks ----------
+  // The song and the clicks play from ONE AudioContext clock (an AudioBufferSourceNode started at `when` from `off`),
+  // so a click lands exactly where its line is, whatever the sound card's latency.
+  var actx = null, src = null, scheduled = {}, raf = 0, when = 0, off = 0, decoding = false, pending = [];
+  function setupAudio() { stop(); }
+  function ctx() { if (!actx) actx = new (global.AudioContext || global.webkitAudioContext)(); return actx; }
+  function click(at, strong) {
+    var o = actx.createOscillator(), g = actx.createGain(); o.frequency.value = strong ? 1760 : 1320;
+    g.gain.setValueAtTime(0.0001, at); g.gain.exponentialRampToValueAtTime(strong ? 0.5 : 0.3, at + 0.002); g.gain.exponentialRampToValueAtTime(0.0001, at + 0.05);
+    o.connect(g); g.connect(actx.destination); o.start(at); o.stop(at + 0.06);
+    pending.push(o); if (pending.length > 64) pending.shift();
+  }
+  function songTime() { return off + Math.max(0, actx.currentTime - when); }
+  // AudioContext.getOutputTimestamp (Web Audio, Chrome 57+): the context time of the sample the speakers play at
+  // performanceTime, so the sound card's whole output delay is in it. outputLatency (Chrome 102+) and baseLatency
+  // are the fallbacks; CEP's older Chromium may have neither of the first two.
+  function heardTime(now) {
+    try {
+      var ts = actx.getOutputTimestamp ? actx.getOutputTimestamp() : null;
+      if (ts && ts.contextTime > 0 && ts.performanceTime > 0 && global.performance) {
+        var ct = ts.contextTime + Math.max(0, global.performance.now() - ts.performanceTime) / 1000;
+        S.outDelay = Math.max(0, actx.currentTime - ct);
+        if (S.outDelay < 1) return off + (ct - when);
+      }
+    } catch (e) {}
+    S.outDelay = actx.outputLatency || actx.baseLatency || 0;
+    return now - S.outDelay;
+  }
+  function play() {
+    if (!S.A || !S.bytes || decoding) return;
+    try { ctx(); if (actx.resume) actx.resume(); } catch (e) { msg("Sound can't play in this panel, but the beats are fine."); return; }
+    if (!S.buf) {
+      decoding = true; $("bsPlay").textContent = "Loading…";
+      actx.decodeAudioData(S.bytes.slice(0)).then(function (b) { S.buf = b; decoding = false; play(); },
+        function () { decoding = false; $("bsPlay").textContent = "Play with clicks"; msg("This file can't be played in the panel, but the beats are fine."); });
+      return;
+    }
+    off = Math.max(S.view.a, Math.min(S.song.outPoint, S.playhead)); if (off >= S.song.outPoint - 0.05) off = S.song.inPoint;
+    src = actx.createBufferSource(); src.buffer = S.buf; src.connect(actx.destination);
+    when = actx.currentTime + 0.08; src.start(when, off); scheduled = {};
+    S.playing = true; $("bsPlay").textContent = "Stop"; loop();
+  }
+  function stop() {
+    if (src) { try { src.stop(); } catch (e) {} src.disconnect(); src = null; }
+    pending.forEach(function (o) { try { o.stop(); } catch (e) {} }); pending = [];
+    S.playing = false; if (raf) cancelAnimationFrame(raf); raf = 0; var b = $("bsPlay"); if (b) b.textContent = "Play with clicks";
+  }
+  function loop() {
+    if (!S.playing) return;
+    var now = songTime(); S.playhead = now;
+    if (now >= S.song.outPoint || now >= S.buf.duration) { stop(); S.playhead = Math.min(S.song.outPoint, S.buf.duration); draw(); return; }
+    var lines = liveCuts(), ahead = now + 0.3;
+    for (var i = 0; i < lines.length; i++) { var t = lines[i].t; if (t >= off && t >= now - 0.005 && t < ahead && !scheduled[t]) { scheduled[t] = 1; click(when + (t - off), lines[i].kind === "bar" || lines[i].kind === "key"); } }
+    // the drawn playhead follows what is HEARD, not what is sent to the sound card
+    S.playhead = Math.max(off, heardTime(now));
+    keepVisible(S.playhead, false); draw(); raf = requestAnimationFrame(loop);
+  }
+  function seek(t) { var was = S.playing; S.playhead = Math.max(S.song.inPoint, Math.min(S.song.outPoint, t)); if (was) { stop(); play(); } }
+
+  // ---------- drawing ----------
+  var cv = null, g2 = null, W = 0, Hh = 166, RULER = 16;
+  function x2t(x) { return S.view.a + (S.view.z - S.view.a) * x / W; }
+  function t2x(t) { return (t - S.view.a) / (S.view.z - S.view.a) * W; }
+  function keepVisible(t, center) {
+    var span = S.view.z - S.view.a; if (t >= S.view.a + span * 0.02 && t <= S.view.z - span * 0.05) return;
+    var a = center ? t - span / 2 : t - span * 0.1; clampView(a, a + span);
+  }
+  function clampView(a, z) {
+    var lo = S.song.inPoint, hi = Math.min(S.A.dur, S.song.outPoint), span = Math.min(z - a, hi - lo);
+    a = Math.max(lo, Math.min(a, hi - span)); S.view = { a: a, z: a + span };
+  }
+  function draw() {
+    if (!cv || !S.A || $("bsBody").hidden) return;
+    var dpr = global.devicePixelRatio || 1, w = cv.clientWidth; if (!w) return;
+    if (cv.width !== Math.round(w * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(Hh * dpr); }
+    W = w; g2.setTransform(dpr, 0, 0, dpr, 0, 0); g2.clearRect(0, 0, W, Hh);
+    var R = RULER, top = R + 19, bot = Hh - 14, mid = (top + bot) / 2, amp = (bot - top) / 2 - 2;
+    // time ruler (seconds), like the top of Premiere's timeline: click or drag on it to move the playhead
+    g2.fillStyle = "#17121a"; g2.fillRect(0, 0, W, R);
+    var span = S.view.z - S.view.a, steps = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120], st = steps[steps.length - 1];
+    for (var si = 0; si < steps.length; si++) if (steps[si] / span * W >= 64) { st = steps[si]; break; }
+    var minor = st / 5; g2.fillStyle = "#5a4e50";
+    for (var tm = Math.ceil(S.view.a / minor) * minor; tm <= S.view.z; tm += minor) g2.fillRect(Math.round(t2x(tm)), R - 4, 1, 4);
+    g2.font = "600 10px Manrope, Segoe UI, sans-serif"; g2.textBaseline = "alphabetic";
+    for (var tl = Math.ceil(S.view.a / st - 1e-9) * st; tl <= S.view.z + 1e-9; tl += st) {
+      var xl = Math.round(t2x(tl)); g2.fillStyle = "#8d8082"; g2.fillRect(xl, R - 8, 1, 8);
+      g2.fillStyle = "#cfc4c5"; g2.fillText(st < 1 ? fmtTime(tl) : fmtDur(tl), xl + 3, R - 5);
+    }
+    g2.fillStyle = "#2a2226"; g2.fillRect(0, R - 1, W, 1);
+    // sections strip
+    S.A.sections.forEach(function (s) {
+      var x0 = Math.max(0, t2x(s.start)), x1 = Math.min(W, t2x(s.end)); if (x1 <= 0 || x0 >= W) return;
+      g2.fillStyle = s.label === "peak" ? "#4a0b14" : "#211b1c"; g2.fillRect(x0, R + 1, x1 - x0 - 1, top - R - 3);
+      if (x1 - x0 > 34) { g2.fillStyle = "#cfc4c5"; g2.font = "700 10.5px Manrope, Segoe UI, sans-serif"; g2.fillText(s.label === "peak" ? "Peak" : s.label === "calm" ? "Calm" : "Build", x0 + 5, R + 14); }
+    });
+    // waveform bars
+    var bw = 3, gap = 1;
+    for (var x = 0; x < W; x += bw + gap) {
+      var ta = x2t(x), tb = x2t(x + bw), ia = Math.floor(ta * S.peakRate), ib = Math.max(ia + 1, Math.ceil(tb * S.peakRate)), m = 0;
+      for (var i = ia; i < ib && i < S.peaks.length; i++) if (S.peaks[i] > m) m = S.peaks[i];
+      var h = Math.max(1, m * amp); g2.fillStyle = ta < S.playhead ? "#e0162a" : "#8d8082"; g2.fillRect(x, mid - h, bw, 2 * h);
+    }
+    // beat ticks (hidden when too dense)
+    var pxBeat = W / ((S.view.z - S.view.a) / (60 / (S.A.bpm || 120)));
+    if (pxBeat >= 5) { g2.fillStyle = "#6b5d5f"; S.A.beats.forEach(function (t) { if (t < S.view.a || t > S.view.z) return; g2.fillRect(Math.round(t2x(t)), bot + 3, 1, 6); }); }
+    // cut lines
+    S.cuts.forEach(function (c, i) {
+      if (c.t < S.view.a || c.t > S.view.z || !inClip(c.t)) return;
+      var X = Math.round(t2x(c.t)) + 0.5, sel = i === S.sel;
+      g2.fillStyle = sel ? "rgba(255,255,255,0.55)" : "rgba(255,200,61,0.32)"; g2.fillRect(X - (sel ? 1 : 0.5), top, sel ? 2 : 1, bot - top);
+      g2.fillStyle = sel ? "#ffffff" : "#ffc83d"; g2.fillRect(X - 1, bot + 1, 2, 12);
+      g2.beginPath(); g2.moveTo(X - 4, bot); g2.lineTo(X + 4, bot); g2.lineTo(X, bot + 5); g2.closePath(); g2.fill();
+    });
+    // playhead
+    var px = t2x(S.playhead);
+    if (px >= 0 && px <= W) { g2.fillStyle = "#fff"; g2.fillRect(Math.round(px), 0, 1, Hh); g2.beginPath(); g2.moveTo(px - 5, 0); g2.lineTo(px + 5, 0); g2.lineTo(px + 5, R - 7); g2.lineTo(px, R - 2); g2.lineTo(px - 5, R - 7); g2.closePath(); g2.fill(); }
+    drawScroll(); showTime();
+  }
+  // thin scroll bar under the waveform: the bright part is what the waveform shows; drag it, or click to jump there
+  function drawScroll() {
+    var tr = $("bsScroll"), th = $("bsScrollThumb"); if (!tr || !th || !S.A) return;
+    var lo = S.song.inPoint, hi = Math.min(S.A.dur, S.song.outPoint), L = hi - lo || 1;
+    th.style.left = ((S.view.a - lo) / L * 100) + "%"; th.style.width = Math.max(1.5, (S.view.z - S.view.a) / L * 100) + "%";
+    var ph = $("bsScrollHead"); if (ph) ph.style.left = ((S.playhead - lo) / L * 100) + "%";
+  }
+
+  // ---------- refresh controls ----------
+  function refresh() {
+    var has = !!S.A;
+    if ($("bsSaveSong")) $("bsSaveSong").disabled = !S.A || !lib.my;
+    if ($("bsShiftAmt")) { var nf = has ? shiftFrames() : 0; $("bsShiftAmt").textContent = nf === 0 ? "0 frames" : (nf > 0 ? "+" : "\u2212") + Math.abs(nf) + (Math.abs(nf) === 1 ? " frame" : " frames"); $("bsShiftL").disabled = $("bsShiftR").disabled = !has; }
+    ["bsPlay", "bsHalf", "bsDouble", "bsTap", "bsEarlier", "bsLater", "bsMarkers", "bsSync", "bsCut", "bsClear"].forEach(function (id) { $(id).disabled = !has; });
+    if (!has) return;
+    var bpm = $("bsBpm"); if (doc.activeElement !== bpm) bpm.value = fmtBpm(S.A.bpm);
+    Array.prototype.forEach.call($("bsModes").children, function (b) { b.classList.toggle("sel", b.getAttribute("data-every") === String(S.every)); });
+    var n = seqTimes().times.length; $("bsCount").textContent = n + (n === 1 ? " cut" : " cuts");
+    $("bsMarkers").disabled = $("bsSync").disabled = $("bsCut").disabled = !n;
+    draw();
+  }
+
+  // ---------- editing ----------
+  function nearestCut(x, px) { var best = -1, bd = px; S.cuts.forEach(function (c, i) { if (!inClip(c.t)) return; var d = Math.abs(t2x(c.t) - x); if (d <= bd) { bd = d; best = i; } }); return best; }
+  function sortKeepSel() { var keep = S.sel >= 0 ? S.cuts[S.sel] : null; S.cuts.sort(function (a, b) { return a.t - b.t; }); S.sel = keep ? S.cuts.indexOf(keep) : -1; }
+  function moveSel(t) { var c = S.cuts[S.sel]; c.t = Math.max(S.song.inPoint, Math.min(S.song.outPoint, snapSong(t))); c.manual = true; S.manual = true; sortKeepSel(); }
+  function addAt(t) { t = snapSong(t); if (!inClip(t)) return; var i = S.cuts.findIndex(function (c) { return Math.abs(c.t - t) < 1e-4; }); if (i >= 0) { S.sel = i; return; } var c = { t: t, kind: "beat", manual: true }; S.cuts.push(c); S.manual = true; S.cuts.sort(function (a, b) { return a.t - b.t; }); S.sel = S.cuts.indexOf(c); }
+  function removeSel() { if (S.sel < 0) return; S.cuts.splice(S.sel, 1); S.manual = true; S.sel = -1; }
+  function stops() {
+    var all = S.A.beats.filter(inClip).concat(liveCuts().map(function (c) { return c.t; })).sort(function (a, b) { return a - b; }), out = [];
+    all.forEach(function (t) { if (!out.length || t - out[out.length - 1] > 1e-4) out.push(t); }); return out;
+  }
+  function step(dir) {
+    var from = S.sel >= 0 ? S.cuts[S.sel].t : S.playhead, st = stops(), t = null, i;
+    if (dir > 0) { for (i = 0; i < st.length; i++) if (st[i] > from + 1e-4) { t = st[i]; break; } }
+    else { for (i = st.length - 1; i >= 0; i--) if (st[i] < from - 1e-4) { t = st[i]; break; } }
+    if (t === null) return;
+    seek(t); var j = S.cuts.findIndex(function (c) { return Math.abs(c.t - t) < 1e-4 && inClip(c.t); }); S.sel = j; keepVisible(t, true); draw();
+  }
+
+  function onKey(e) {
+    if (!S.shown || !S.A || $("bsBody").hidden || ($("bsDlg") && !$("bsDlg").hidden)) return;
+    var t = e.target; if (t && (t.tagName === "INPUT" && t.type !== "checkbox" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;   // typing in the tempo box
+    var k = e.keyCode, ctrl = e.ctrlKey || e.metaKey, done = true;
+    if (k === 18) { e.preventDefault(); return; }
+    if (ctrl && k === 90) { if (e.shiftKey) redo(); else undo(); }
+    else if (ctrl) done = false;
+    else if (k === 68 || k === 46) { if (S.sel >= 0) change(removeSel); }
+    else if (k === 32) { if (S.playing) stop(); else play(); }
+    else if (k === 77) change(function () { addAt(S.playhead); });
+    else if (k === 37 || k === 39) { if (S.sel >= 0) { var c = S.cuts[S.sel]; change(function () { moveSel(c.t + (k === 39 ? 1 : -1) * frameSong()); }); seek(S.cuts[S.sel].t); keepVisible(S.playhead, false); draw(); } }
+    else if (k === 38) step(1);
+    else if (k === 40) step(-1);
+    else done = false;
+    if (done) { e.preventDefault(); e.stopPropagation(); }
+  }
+
+  function bindWave() {
+    cv = $("bsWave"); g2 = cv.getContext("2d");
+    var drag = null, scrub = null, sdrag = null;
+    cv.addEventListener("mousedown", function (e) {
+      if (!S.A) return; var r = cv.getBoundingClientRect(), x = e.clientX - r.left, i = nearestCut(x, 5);
+      $("view-beat").focus();
+      if (e.clientY - r.top < RULER) { scrub = { was: S.playing }; stop(); S.sel = -1; S.playhead = Math.max(S.song.inPoint, Math.min(S.song.outPoint, x2t(x))); draw(); e.preventDefault(); return; }
+      if (i >= 0) { S.undo.push(snapshot()); S.redo = []; S.sel = i; drag = { moved: false }; cv.classList.add("drag"); seek(S.cuts[i].t); draw(); }
+      else { S.sel = -1; seek(x2t(x)); draw(); }
+    });
+    global.addEventListener("mousemove", function (e) {
+      if (scrub) { var rr = cv.getBoundingClientRect(), xx = Math.max(0, Math.min(W, e.clientX - rr.left)); S.playhead = Math.max(S.song.inPoint, Math.min(S.song.outPoint, x2t(xx))); keepVisible(S.playhead, false); draw(); return; }
+      if (sdrag) { var tw = $("bsScroll").getBoundingClientRect().width || 1, L = Math.min(S.A.dur, S.song.outPoint) - S.song.inPoint, dt = (e.clientX - sdrag.x) / tw * L; clampView(sdrag.a + dt, sdrag.a + dt + (S.view.z - S.view.a)); draw(); return; }
+      if (!drag) return; var r = cv.getBoundingClientRect(), x = Math.max(0, Math.min(W, e.clientX - r.left));
+      drag.moved = true; moveSel(x2t(x)); S.playhead = S.cuts[S.sel].t; refresh();
+    });
+    global.addEventListener("mouseup", function () {
+      if (scrub) { var w = scrub.was; scrub = null; if (w) play(); return; }
+      if (sdrag) { sdrag = null; $("bsScroll").classList.remove("drag"); return; }
+      if (!drag) return; var mv = drag.moved; if (!mv) S.undo.pop(); drag = null; cv.classList.remove("drag"); refresh(); if (mv) edited(); });
+    // the wheel works like Premiere's timeline: the wheel moves through the song, Alt + wheel zooms at the mouse
+    // (Ctrl + wheel zooms too, in case Alt is taken by the system)
+    var onWheel = function (e) {
+      if (!S.A) return; e.preventDefault();
+      var r = cv.getBoundingClientRect(), x = Math.max(0, Math.min(W, e.clientX - r.left)), span = S.view.z - S.view.a;
+      var dy = e.deltaY || 0, dx = e.deltaX || 0;
+      if (e.altKey || e.ctrlKey) {
+        var dz = dy || dx; if (!dz) return; var t = x2t(x), f = dz > 0 ? 1.25 : 0.8, ns = Math.max(2, span * f), a = t - (t - S.view.a) * ns / span;
+        clampView(a, a + ns);
+      } else {
+        var dd = Math.abs(dx) > Math.abs(dy) ? dx : dy; if (!dd) return;
+        var px = e.deltaMode === 1 ? dd * 40 : e.deltaMode === 2 ? dd * W : dd;   // lines or pages -> pixels
+        var mv = Math.max(-0.5, Math.min(0.5, px / 600)) * span; clampView(S.view.a + mv, S.view.z + mv);
+      }
+      draw();
+    };
+    cv.addEventListener("wheel", onWheel, { passive: false });
+    var sc = $("bsScroll");
+    if (sc) {
+      sc.addEventListener("wheel", onWheel, { passive: false });
+      sc.addEventListener("mousedown", function (e) {
+        if (!S.A) return; e.preventDefault(); $("view-beat").focus();
+        var r = sc.getBoundingClientRect(), lo = S.song.inPoint, L = Math.min(S.A.dur, S.song.outPoint) - lo, span = S.view.z - S.view.a;
+        if (e.target !== $("bsScrollThumb")) { var c = lo + (e.clientX - r.left) / r.width * L; clampView(c - span / 2, c + span / 2); draw(); }
+        sdrag = { x: e.clientX, a: S.view.a }; sc.classList.add("drag");
+      });
+    }
+    global.addEventListener("resize", draw);
+  }
+
+  // ---------- actions ----------
+  function result(r, okText) { if (r && r.ok) msg(okText(r), true); else msg((r && r.error) || "Something went wrong."); }
+  function act(kind) {
+    var st = seqTimes(), sg = S.song, base = { sequenceId: sg.sequenceId, times: st.times };
+    S.saveArmed = true; showSaved(null); saveSoon(true);   // using the lines counts as keeping them
+    if (!st.times.length) { msg("There are no yellow lines inside the song clip."); return; }
+    if (kind === "markers") host("$._M6V_.beat.addMarkers(" + job({ sequenceId: sg.sequenceId, times: st.times, kinds: st.kinds, clearOld: true }) + ")").then(function (r) { result(r, function (x) { return x.added + " markers added" + (x.removed ? " (" + x.removed + " old M6 markers replaced)" : "") + ". Each one is a separate step in Premiere's Undo."; }); });
+    if (kind === "sync") host("$._M6V_.beat.syncClips(" + job(Object.assign(base, { song: { track: sg.track, startTicks: sg.startTicks } })) + ")").then(function (r) { result(r, function (x) { return x.placed + " clips placed on " + x.track + (x.skipped ? " (" + x.skipped + " left over: not enough yellow lines)" : "") + "."; }); });
+    if (kind === "cut") host("$._M6V_.beat.cutOnBeats(" + job(Object.assign(base, { song: { track: sg.track, startTicks: sg.startTicks }, frame: E.frameDur(sg.ticksPerFrame) })) + ")").then(function (r) { result(r, function (x) { return x.cuts + " cuts made. " + x.note; }); });
+  }
+
+  function init() {
+    if (!E || !$("view-beat")) return;
+    bindWave();
+    $("bsAnalyze").addEventListener("click", analyze);
+    if ($("bsLib")) {
+      libLoad();
+      $("bsSaveSong").addEventListener("click", saveSong);
+      $("bsUseM6").addEventListener("click", function () { if (S.m6Entry) useEntry(S.m6Entry, "M6 Songs"); });
+      $("bsOwnBeats").addEventListener("click", function () { showM6(null); });
+      doc.querySelector(".bs-tabs").addEventListener("click", function (ev) { var b = ev.target.closest(".bs-tab"); if (!b) return; lib.tab = b.getAttribute("data-lib"); libLoad(); });
+      $("bsLibSearch").addEventListener("input", libDraw);
+      $("bsLibList").addEventListener("click", function (ev) { var b = ev.target.closest("[data-act]"), row = ev.target.closest(".bs-lib-row"); if (!b || !row) return; var e = entryOf(row.getAttribute("data-id")); if (!e) return;
+        if (b.getAttribute("data-act") === "use") useEntry(e, lib.tab === "my" ? "My Songs" : "M6 Songs"); else delSong(e); });
+      $("bsLibList").addEventListener("contextmenu", function (ev) { var row = ev.target.closest(".bs-lib-row"); if (!row || lib.tab !== "my") return; ev.preventDefault(); var e = entryOf(row.getAttribute("data-id")); if (e) menu(ev, e); });
+      doc.addEventListener("mousedown", function (ev) { var m = $("bsMenu"); if (!m.hidden && !m.contains(ev.target)) m.hidden = true; });
+      doc.addEventListener("keydown", function (ev) { if (ev.key === "Escape") $("bsMenu").hidden = true; });
+    }
+    if ($("bsRecover")) { $("bsRecover").addEventListener("click", recoverSaved); $("bsSavedCancel").addEventListener("click", function () { showSaved(null); }); }
+    $("bsPlay").addEventListener("click", function () { if (S.playing) stop(); else play(); });
+    $("bsHalf").addEventListener("click", function () { change(function () { setA(E.half(S.A)); }); });
+    $("bsDouble").addEventListener("click", function () { change(function () { setA(E.double(S.A)); }); });
+    $("bsEarlier").addEventListener("click", function () { change(function () { setA(E.shiftBar(S.A, -1)); }); });
+    $("bsLater").addEventListener("click", function () { change(function () { setA(E.shiftBar(S.A, 1)); }); });
+    $("bsModes").addEventListener("click", function (e) { var b = e.target.closest("[data-every]"); if (!b || !S.A) return; var v = b.getAttribute("data-every"); change(function () { S.every = v === "smart" ? "smart" : Number(v); regen(); }); });
+    $("bsTap").addEventListener("click", function () {
+      var now = Date.now() / 1000; if (S.taps.length && now - S.taps[S.taps.length - 1] > 2) S.taps = []; S.taps.push(now);
+      var bpm = E.tapTempo(S.taps); if (bpm) { $("bsBpm").value = String(bpm); setBpmTyped(bpm); } else msg("Keep tapping on the beat…", true);
+    });
+    var bpmBox = $("bsBpm");
+    bpmBox.addEventListener("keydown", function (e) { if (e.key === "Enter") { bpmBox.blur(); } else if (e.key === "Escape") { bpmBox.value = fmtBpm(S.A.bpm); bpmBox.blur(); } });
+    bpmBox.addEventListener("change", function () { setBpmTyped(bpmBox.value); });
+    $("bsSnap").addEventListener("change", function () { refresh(); });
+    $("bsMarkers").addEventListener("click", function () { act("markers"); });
+    $("bsSync").addEventListener("click", function () { act("sync"); });
+    $("bsCut").addEventListener("click", function () { act("cut"); });
+    $("bsClear").addEventListener("click", function () { host("$._M6V_.beat.clearMarkers(" + JSON.stringify(S.song ? S.song.sequenceId : "") + ")").then(function (r) { result(r, function (x) { return x.removed + " M6 markers removed."; }); }); });
+    doc.addEventListener("keydown", onKey);
+    doc.addEventListener("keyup", function (e) { if (e.keyCode === 18 && S.shown) e.preventDefault(); });
+    if ($("bsShiftL")) { $("bsShiftL").addEventListener("click", function () { shiftAll(-1); }); $("bsShiftR").addEventListener("click", function () { shiftAll(1); }); }
+    refresh();
+  }
+  function setBpmTyped(v) {
+    var n = Number(String(v).replace(",", ".")); if (!S.A) return;
+    if (!(n >= 30 && n <= 300)) { msg("Type a tempo between 30 and 300 BPM."); $("bsBpm").value = fmtBpm(S.A.bpm); return; }
+    msg(""); change(function () { setA(E.setBpm(S.A, n)); });
+  }
+
+  global.M6BeatSync = {
+    shown: function () { S.shown = true; updateKeys(); setTimeout(draw, 0); },
+    hidden: function () { S.shown = false; stop(); updateKeys(); },
+    _state: S, _keysOn: function () { return S.keysOn; }, _KEYS: KEYS
+  };
+  if (doc.readyState === "loading") doc.addEventListener("DOMContentLoaded", init); else init();
+})(window);

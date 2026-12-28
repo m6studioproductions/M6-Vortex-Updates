@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>M6 Vortex Ultimate FX Suite</title>
+  <link rel="stylesheet" href="css/panel.css?v=312">
+  <link rel="stylesheet" href="css/color.css?v=312">
+  <link rel="stylesheet" href="css/strong.css?v=312">
+  <link rel="stylesheet" href="css/library.css?v=312">
+  <link rel="stylesheet" href="css/beatsync.css?v=318">
+  <link rel="stylesheet" href="css/compact.css?v=312">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <img class="logo-img" src="img/logo_m6.png" alt="M6">
+      <div class="brand-sep" aria-hidden="true"></div>
+      <div class="brand-text">
+        <div class="title">M6 VORTEX</div>
+        <div class="subtitle">Ultimate FX Suite</div>
+      </div>
+    </div>
+    <div class="host-pill" id="hostPill" title="Host connection">
+      <span class="dot" id="hostDot"></span><span id="hostText">Connecting…</span>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="library" role="tab">Effects</button>
+    <button class="tab" data-tab="color" role="tab">Color</button>
+    <button class="tab" data-tab="beat" role="tab">Beat Sync</button>
+    <button class="tab" data-tab="medialib" role="tab">Library</button>
+    <button class="tab" data-tab="status" role="tab">Status</button>
+    <button class="tab" data-tab="settings" role="tab">Settings</button>
+  </nav>
+
+  <main>
+    <section class="view active" id="view-library">
+      <nav class="type-tabs" id="typeTabs" role="tablist" aria-label="Show">
+        <button class="tab active" data-type="all" role="tab">All</button>
+        <button class="tab" data-type="effects" role="tab">Effects</button>
+        <button class="tab" data-type="transitions" role="tab">Transitions</button>
+        <button class="tab" data-type="presets" role="tab">Presets</button>
+        <button class="tab fav-tab" data-type="favorites" role="tab">★ Favorites</button>
+      </nav>
+      <div class="search-row">
+        <input id="search" type="search" placeholder="Search effects, transitions, presets…" autocomplete="off">
+      </div>
+      <nav class="crumbs" id="crumbs" hidden>
+        <button class="crumb-back" id="crumbBack">&#8592; All categories</button>
+        <span class="crumb-current" id="crumbCurrent"></span>
+      </nav>
+      <div class="seg" id="catTabs" hidden></div>
+      <div class="grid" id="grid"></div>
+      <p class="empty" id="emptyMsg" hidden>No items match.</p>
+      <div class="drawer" id="presetDrawer" hidden>
+        <div class="drawer-head">
+          <div><div class="drawer-title" id="presetTitle"></div><div class="drawer-sub" id="presetSub"></div></div>
+          <button class="btn" id="presetClose">Close</button>
+        </div>
+        <ul class="preset-list" id="presetList"></ul>
+      </div>
+      <p class="hint tip" id="tip">Select clips in the timeline, then press Apply (or double-click a card). For a transition, select the two clips around the cut.</p>
+    </section>
+
+    <section class="view" id="view-color">
+      <div class="cx">
+        <div class="cx-left">
+          <div class="cx-view" id="cxView">
+            <canvas id="cxCanvas"></canvas>
+            <div class="cx-split" id="cxSplit" hidden><span></span></div>
+            <div class="cx-tag left" id="cxTagB" hidden>Before</div>
+            <div class="cx-tag right" id="cxTagA" hidden>After</div>
+            <div class="cx-pickhint" id="cxPickHint" hidden></div>
+            <div class="cx-empty" id="cxEmpty">Select a clip in the timeline.</div>
+          </div>
+          <div class="cx-viewbar">
+            <button class="cx-btn" id="cxUndo" disabled>Undo</button>
+            <button class="cx-btn" id="cxRedo" disabled>Redo</button>
+            <button class="cx-btn" id="cxSplitBtn">Split</button>
+            <button class="cx-btn" id="cxHold" title="Hold to see the clip as it came in">Hold: original</button>
+            <button class="cx-btn" id="cxResetAll">Reset all</button>
+          </div>
+        </div>
+        <div class="cx-right" id="cxRight">
+          <div class="cx-sec">
+            <div class="cx-auto3">
+              <button class="cx-auto" id="cxAutoCorrect" title="Light and white balance only">Auto Correct</button>
+              <button class="cx-auto" id="cxAutoGrade" title="A grade in wheels, curves, HSL and split toning. Each press gives another take.">Auto Grade</button>
+              <button class="cx-auto" id="cxAutoLut" title="The best look for this shot">Auto LUT</button>
+            </div>
+            <div class="cx-line"><span class="cx-lbl">Grade style</span><select id="cxStyle" class="cx-grow"></select></div>
+            <div id="cxAmountRow"></div>
+            <div class="cx-say" id="cxSay" dir="ltr"></div>
+            <div class="cx-top3" id="cxTop3"></div>
+          </div>
+          <div class="cx-sec">
+            <div class="cx-head"><h4>Camera</h4></div>
+            <select id="cxCamera" class="cx-full"></select>
+            <div class="cx-line" id="cxLevelsRow" hidden><span class="cx-lbl">Log levels</span><select id="cxLevels" class="cx-grow"></select></div>
+          </div>
+          <div class="cx-sec">
+            <div class="cx-head"><h4>Strength</h4></div>
+            <div id="cxStrength"></div>
+          </div>
+          <div class="cx-sec">
+            <div class="cx-head"><h4>LUTs</h4><div><button class="cx-sm" id="cxImport">Import .cube</button></div></div>
+            <input id="cxSearch" type="search" class="cx-full" placeholder="Search looks" autocomplete="off">
+            <div class="cx-chips" id="cxCats"></div>
+            <div class="cx-grid" id="cxLooks"></div>
+            <div class="cx-slots" id="cxSlots"></div>
+          </div>
+          <div class="cx-sec">
+            <div class="cx-head"><h4>Basic</h4><div><button class="cx-sm pick" id="cxPickWB" data-pick="wb">White balance picker</button><button class="cx-sm" data-reset="basic">Reset</button></div></div>
+            <canvas class="cx-hist" id="cxHist"></canvas>
+            <div id="cxBasic"></div>
+          </div>
+          <div class="cx-sec">
+            <div class="cx-head"><h4>Protect</h4><div><button class="cx-sm pick" id="cxPickSkin" data-pick="skin" hidden>Pick skin</button></div></div>
+            <div id="cxProtect"></div>
+          </div>
+          <div class="cx-sec">
+            <div class="cx-head"><h4>Color wheels</h4><div><button class="cx-sm" data-reset="wheels">Reset</button></div></div>
+            <div class="cx-wheels" id="cxWheels"></div>
+          </div>
+          <div class="cx-sec">
+            <div class="cx-head"><h4>Curves</h4><div><button class="cx-sm pick" data-pick="curve">Pick point</button><button class="cx-sm" data-reset="curves">Reset</button></div></div>
+            <div class="cx-seg" id="cxCurveCh"></div>
+            <canvas class="cx-curve" id="cxCurve"></canvas>
+            <div class="cx-note">Drag a point up or down. Double-click a point to reset it.</div>
+          </div>
+          <div class="cx-sec">
+            <div class="cx-head"><h4>HSL</h4><div><button class="cx-sm pick" id="cxPickColor" data-pick="hsl" hidden>Pick color</button><button class="cx-sm" data-reset="hsl">Reset</button></div></div>
+            <div id="cxPicksBox" hidden>
+              <div class="cx-chips" id="cxPicks"></div>
+              <div id="cxPickSliders"></div>
+              <label class="cx-check"><input type="checkbox" id="cxMask"> Show mask</label>
+            </div>
+            <div class="cx-dots" id="cxDots"></div>
+            <div id="cxBand"></div>
+          </div>
+          <div class="cx-sec">
+            <div class="cx-head"><h4>Match</h4><div><button class="cx-sm" id="cxAddRef">Add image</button></div></div>
+            <div class="cx-refs" id="cxRefs"></div>
+            <div id="cxMatchRow"></div>
+            <div class="cx-note" id="cxMatchNote">Add a picture from your PC: the shot's light and colors move toward it. Everything stays editable sliders.</div>
+          </div>
+          <div class="cx-sec">
+            <div class="cx-head"><h4>My looks</h4></div>
+            <div class="cx-line"><input id="cxSaveName" type="text" class="cx-grow" placeholder="Name"><button class="cx-sm" id="cxSave">Save</button></div>
+            <div class="cx-chips" id="cxSaved"></div>
+            <div class="cx-line"><button class="cx-sm" id="cxCopy">Copy grade</button><button class="cx-sm" id="cxPaste" disabled>Paste to selected clips</button></div>
+          </div>
+          <div class="cx-busy" id="cxBusy" hidden></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-beat" tabindex="-1">
+      <div class="bs">
+        <div class="bs-top">
+          <button class="btn primary" id="bsAnalyze">Analyze selected song</button>
+          <div class="bs-song" id="bsSong" hidden><b id="bsSongName"></b> <span id="bsSongDur"></span></div>
+          <span class="bs-time" id="bsTime" title="Playhead / song length"></span>
+          <span class="bs-grow"></span>
+          <button class="btn" id="bsPlay" disabled>Play with clicks</button>
+          <button class="btn primary" id="bsSaveSong" disabled>Save this song</button>
+        </div>
+        <p class="bs-hint" id="bsHint">Select a song on the timeline, then press Analyze.</p>
+        <div class="bs-saved" id="bsSaved" hidden>
+          <div class="bs-saved-text"><b>You worked on this song before</b><small id="bsSavedInfo"></small></div>
+          <button class="btn bs-recover" id="bsRecover">Recover</button><button class="btn" id="bsSavedCancel">Cancel</button>
+        </div>
+        <div class="bs-saved" id="bsM6Bar" hidden>
+          <div class="bs-saved-text"><b>M6 Studio already made beats for this song</b><small id="bsM6Info"></small></div>
+          <button class="btn bs-recover" id="bsUseM6">Use M6 beats</button><button class="btn" id="bsOwnBeats">Make my own</button>
+        </div>
+        <p class="bs-msg" id="bsMsg" hidden></p>
+        <div class="bs-body" id="bsBody" hidden>
+          <div class="bs-wave" id="bsWaveBox"><canvas id="bsWave" height="166"></canvas></div>
+          <div class="bs-scroll" id="bsScroll" title="Drag to move through the song"><div class="bs-scroll-thumb" id="bsScrollThumb"></div><div class="bs-scroll-head" id="bsScrollHead"></div></div>
+          <div class="bs-groups">
+            <div class="bs-group"><div class="bs-label">Tempo (BPM)</div>
+              <div class="bs-row"><input class="bs-bpm" id="bsBpm" type="text" inputmode="decimal" spellcheck="false" aria-label="Tempo in BPM">
+                <button class="btn" id="bsHalf">Half</button><button class="btn" id="bsDouble">Double</button><button class="btn" id="bsTap">Tap</button></div></div>
+            <div class="bs-group"><div class="bs-label">First beat of the bar</div>
+              <div class="bs-row"><button class="btn" id="bsEarlier">Earlier</button><button class="btn" id="bsLater">Later</button></div></div>
+            <div class="bs-group"><div class="bs-label">Shift all lines</div>
+              <div class="bs-row"><button class="btn" id="bsShiftL" title="Move every line one frame earlier">&minus; 1 frame</button><button class="btn" id="bsShiftR" title="Move every line one frame later">+ 1 frame</button><span class="bs-shift" id="bsShiftAmt">0 frames</span></div></div>
+            <div class="bs-group"><div class="bs-label">Cut every</div>
+              <div class="bs-row bs-modes" id="bsModes"><button class="btn" data-every="1">1 beat</button><button class="btn" data-every="2">2 beats</button><button class="btn" data-every="4">4 beats</button><button class="btn" data-every="8">8 beats</button><button class="btn" data-every="smart">Smart</button></div></div>
+          </div>
+          <div class="bs-cards">
+            <div class="bs-card"><button class="btn primary" id="bsMarkers">Add markers</button><p>Puts a marker on every yellow line.</p></div>
+            <div class="bs-card"><button class="btn primary" id="bsSync">Sync clips</button><p>Starts each selected clip on a yellow line.</p></div>
+            <div class="bs-card"><button class="btn primary" id="bsCut">Cut on beats</button><p>Cuts the selected clip at every yellow line.</p></div>
+          </div>
+          <div class="bs-bottom">
+            <label class="bs-check"><input type="checkbox" id="bsSnap" checked> Snap to frames</label>
+            <span class="bs-grow"></span>
+            <span class="bs-count" id="bsCount"></span>
+            <button class="btn" id="bsClear">Clear M6 markers</button>
+          </div>
+        </div>
+      <div class="bs-lib" id="bsLib">
+          <div class="bs-lib-head">
+            <div class="bs-tabs" role="tablist"><button class="bs-tab sel" data-lib="my" role="tab">My Songs <span id="bsMyN">0</span></button><button class="bs-tab" data-lib="m6" role="tab">M6 Songs <span id="bsM6N">0</span></button></div>
+            <span class="bs-grow"></span>
+            <input class="bs-lib-search" id="bsLibSearch" type="search" placeholder="Search songs" spellcheck="false" aria-label="Search songs">
+          </div>
+          <div class="bs-lib-list" id="bsLibList"></div>
+          <p class="bs-lib-note" id="bsLibNote"></p>
+        </div>
+        <div class="bs-menu" id="bsMenu" hidden></div>
+        <div class="bs-dlg" id="bsDlg" hidden><div class="bs-dlg-box">
+          <b id="bsDlgTitle"></b><p id="bsDlgText"></p><input id="bsDlgIn" type="text" spellcheck="false" maxlength="120">
+          <div class="bs-dlg-btns"><button class="btn" id="bsDlgNo">Cancel</button><button class="btn primary" id="bsDlgYes">Save</button></div>
+        </div></div>
+      </div>
+    </section>
+
+    <section class="view" id="view-medialib">
+      <div class="ml">
+        <aside class="ml-side">
+          <div class="ml-kind" id="mlKind" role="group" aria-label="Show">
+            <button data-k="sounds" class="on" aria-pressed="true">Sounds</button><button data-k="overlays" aria-pressed="false">Overlays</button>
+          </div>
+          <div class="ml-fsearch">
+            <input id="mlFq" type="search" placeholder="Search folders" autocomplete="off" aria-label="Search folders">
+            <button class="ml-plus" id="mlNewF" title="New folder" aria-label="New folder">+</button>
+          </div>
+          <div class="ml-newrow" id="mlNewRow" hidden>
+            <input id="mlNewName" maxlength="120" placeholder="Folder name" aria-label="New folder name">
+            <p class="ml-err hint2" id="mlNewErr" hidden></p>
+            <div class="row"><button class="btn" id="mlNewCancel">Cancel</button><button class="btn primary" id="mlNewOk">Make folder</button></div>
+            <div class="hint2">Enter saves · Esc cancels</div>
+          </div>
+          <div class="ml-flist" id="mlFlist"></div>
+        </aside>
+        <section class="ml-main">
+          <div class="ml-bar">
+            <button class="crumb-back" id="mlBack" hidden></button>
+            <div class="ml-ttl"><h2 id="mlTitle">All sounds</h2><div class="ml-sub" id="mlSub"></div></div>
+            <input id="mlQ" type="search" placeholder="Search all sounds" autocomplete="off" aria-label="Search files">
+            <button class="btn" id="mlAddFiles">+ Add files</button>
+            <button class="btn" id="mlAddFolder">+ Add folder</button>
+          </div>
+          <div class="ml-body" id="mlBody"></div>
+          <div class="ml-drop" id="mlDrop">
+            <span id="mlDropTxt">Drop files or a folder here.<span class="more"> They are copied into the library; your originals stay where they are.</span></span>
+            <div class="ml-prog" id="mlProg" hidden><div class="bar"><i id="mlProgBar"></i></div><div class="txt" id="mlProgTxt"></div><button class="btn" id="mlCancelCopy">Stop</button></div>
+          </div>
+        </section>
+      </div>
+      <div class="ml-undo" id="mlUndo" hidden></div>
+      <div class="ml-menu" id="mlMenu" role="menu" hidden></div>
+      <div class="ml-dlgwrap" id="mlDlgWrap" hidden><div class="ml-dlg" id="mlDlg" role="dialog" aria-modal="true"></div></div>
+    </section>
+
+    <section class="view" id="view-status">
+      <div class="card">
+        <h3>Host</h3>
+        <dl class="kv" id="hostInfo"></dl>
+      </div>
+      <div class="card">
+        <h3>Native modules</h3>
+        <p class="hint">Each loaded M6 Vortex effect reports itself here when Premiere loads it.</p>
+        <ul class="modules" id="modules"></ul>
+      </div>
+      <div class="card">
+        <h3>Sequence</h3>
+        <dl class="kv" id="seqInfo"></dl>
+        <button class="btn" id="refreshCtx">Refresh</button>
+      </div>
+    </section>
+
+    <section class="view" id="view-settings">
+      <div class="card">
+        <h3>Rendering</h3>
+        <label class="field">GPU preference
+          <select id="gpuPref">
+            <option value="auto">Automatic</option>
+            <option value="cuda">NVIDIA CUDA</option>
+            <option value="opencl">OpenCL (AMD / Intel)</option>
+            <option value="cpu">CPU only</option>
+          </select>
+        </label>
+        <label class="field">Preview quality
+          <select id="quality">
+            <option value="full">Full</option>
+            <option value="balanced">Balanced</option>
+            <option value="draft">Draft</option>
+          </select>
+        </label>
+        <label class="field">Quick apply from panel
+          <input type="checkbox" id="quickApply" checked>
+        </label>
+        <p class="hint">Quick apply uses Premiere's undocumented QE scripting API. It may stop working in a future
+          Premiere version; the Effects panel always works.</p>
+        <button class="btn primary" id="saveSettings">Save</button>
+        <span class="saved" id="savedMsg" hidden>Saved</span>
+      </div>
+      <div class="card" id="updCard">
+        <h3>Updates</h3>
+        <p class="hint" id="updStatus">Checks once a day when the panel opens.</p>
+        <pre class="upd-notes" id="updNotes" hidden></pre>
+        <button class="btn" id="updCheck">Check for updates</button>
+        <button class="btn primary" id="updGo" hidden>Update</button>
+      </div>
+      <div class="card">
+        <h3>Diagnostics</h3>
+        <dl class="kv" id="diag"></dl>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" hidden></div>
+  <footer class="foot" id="foot"></footer>
+
+  <script src="js/lib/CSInterface.js" onerror="window.__noCSI = true"></script>
+  <script src="js/bridge.js?v=312"></script>
+  <script src="js/main.js?v=312"></script>
+  <script src="js/color.js?v=312"></script>
+  <script src="js/medialib_core.js?v=312"></script>
+  <script src="js/medialib_ui.js?v=312"></script>
+  <script src="js/beat_engine.js?v=321"></script>
+  <script src="js/beatsave.js?v=317"></script>
+  <script src="js/songprint.js?v=316"></script>
+  <script src="js/songlib.js?v=317"></script>
+  <script src="js/beatsync_ui.js?v=318"></script>
+  <script src="js/updater.js?v=312"></script>
+  <script src="js/update_ui.js?v=312"></script>
+  <script>window.M6Color && window.M6Color.init();</script>
+</body>
+</html>

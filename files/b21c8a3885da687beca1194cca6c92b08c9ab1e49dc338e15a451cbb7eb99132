@@ -1,0 +1,728 @@
+/* M6 Vortex - Beat Sync engine (no UI, no Premiere calls).
+ * Based on the owner's own M6 Beats analysis (onset flux, autocorrelation, dynamic-programming tracker),
+ * with these changes: tempo octave for fast songs, local tempo (changes and ramps), no beats in leading or
+ * trailing silence, downbeat from bass + harmony change + accent, tempo edits (half, double, typed BPM, tap),
+ * cut lists (every 1/2/4/8 beats or Smart), song-to-sequence time and frame snapping.
+ *
+ * Works in the CEP panel (window.M6BeatEngine, also under --mixed-context where `module` exists) and in Node.
+ *   decode(input)            -> Promise<{mono, sr}>   (file path, ArrayBuffer or Uint8Array; mp3/wav/m4a/aac in the panel)
+ *   analyze(mono, sr, onProg)-> Promise<A>          A = {bpm, beats, phase, sections, region, tempoCurve, variable, dur, ...}
+ *   half(A) / double(A) / setBpm(A, bpm) / shiftBar(A, n) -> new A (A itself is never changed)
+ *   tapTempo(timesSeconds)   -> bpm or 0
+ *   cuts(A, {every: 1|2|4|8|'smart', sensitivity: 0..100, minGap}) -> [{t, kind:'bar'|'beat'|'hit'|'key', name}]
+ *   toSequence(times, clip)  -> sequence seconds; clip = {start, inPoint, outPoint, speed}
+ *   snap(times, ticksPerFrame) -> times on frame boundaries (Premiere ticks: 254016000000 per second)
+ */
+(function (root, factory) {
+  var api = factory();
+  if (typeof module === "object" && module && module.exports) module.exports = api;
+  if (root && typeof root === "object") root.M6BeatEngine = api;
+})(typeof window !== "undefined" ? window : this, function () {
+  "use strict";
+  const TICKS = 254016000000;
+  const SR2 = 11025, N = 512, H = 128, FPS = SR2 / H, LAT = 0.005;
+  const median = (a) => { if (!a.length) return 0; const s = Array.from(a).sort((x, y) => x - y); return s[s.length >> 1]; };
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  const nn = (v, d) => (v === undefined || v === null ? d : v);
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  // tempo from the beats: median over 8-beat spans (frame rounding averages out)
+  const bpmOf = (b, fallback) => { if (b.length < 2) return fallback; const k = Math.min(8, b.length - 1), sp = []; for (let i = 0; i + k < b.length; i++) sp.push((b[i + k] - b[i]) / k); return 60 / median(sp); };
+
+  // ---------- decoding ----------
+  function parseWav(ab) {
+    const v = new DataView(ab), tag = (o) => String.fromCharCode(v.getUint8(o), v.getUint8(o + 1), v.getUint8(o + 2), v.getUint8(o + 3));
+    if (v.byteLength < 12 || tag(0) !== "RIFF" || tag(8) !== "WAVE") throw new Error("This file type can't be read here. Use a WAV, MP3 or M4A of the song.");
+    let o = 12, fmt = null, data = null;
+    while (o + 8 <= v.byteLength) {
+      const id = tag(o), size = v.getUint32(o + 4, true);
+      if (id === "fmt ") { fmt = { code: v.getUint16(o + 8, true), ch: v.getUint16(o + 10, true), sr: v.getUint32(o + 12, true), bits: v.getUint16(o + 22, true) }; if (fmt.code === 0xFFFE && size >= 40) fmt.code = v.getUint16(o + 8 + 24, true); }
+      else if (id === "data") { data = { off: o + 8, size: Math.min(size, v.byteLength - o - 8) }; break; }
+      o += 8 + size + (size & 1);
+    }
+    if (!fmt || !data || !fmt.ch || !fmt.sr) throw new Error("The WAV file is damaged.");
+    const bps = fmt.bits / 8, n = Math.floor(data.size / (bps * fmt.ch)), mono = new Float32Array(n);
+    const rd = fmt.code === 3 ? (p) => (bps === 4 ? v.getFloat32(p, true) : v.getFloat64(p, true))
+      : bps === 1 ? (p) => (v.getUint8(p) - 128) / 128
+      : bps === 2 ? (p) => v.getInt16(p, true) / 32768
+      : bps === 3 ? (p) => ((v.getUint8(p) | (v.getUint8(p + 1) << 8) | (v.getInt8(p + 2) << 16)) / 8388608)
+      : (p) => v.getInt32(p, true) / 2147483648;
+    for (let i = 0, p = data.off; i < n; i++) { let s = 0; for (let c = 0; c < fmt.ch; c++, p += bps) s += rd(p); mono[i] = s / fmt.ch; }
+    return { mono, sr: fmt.sr };
+  }
+  function bufferToMono(buf) {
+    const n = buf.length, ch = buf.numberOfChannels, mono = new Float32Array(n);
+    for (let c = 0; c < ch; c++) { const d = buf.getChannelData(c); for (let i = 0; i < n; i++) mono[i] += d[i] / ch; }
+    return { mono, sr: buf.sampleRate };
+  }
+  async function readFile(path) {
+    const fs = (typeof require === "function") ? require("fs") : null;
+    if (!fs) throw new Error("Reading files needs the panel's Node access.");
+    const b = await fs.promises.readFile(path);
+    return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+  }
+  // Decoding runs off the page's main thread (decodeAudioData), straight to 22050 Hz, so long songs don't freeze the panel.
+  async function decode(input) {
+    if (input && input.mono && input.sr) return input;
+    let ab = typeof input === "string" ? await readFile(input) : (input instanceof ArrayBuffer ? input : (ArrayBuffer.isView(input) ? input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength) : null));
+    if (!ab) throw new Error("Nothing to read.");
+    const OAC = typeof window !== "undefined" && (window.OfflineAudioContext || window.webkitOfflineAudioContext);
+    if (OAC) {
+      try { const ctx = new OAC(1, 2, 22050); return bufferToMono(await ctx.decodeAudioData(ab.slice(0))); }
+      catch (e) { /* fall through to the WAV reader */ }
+    }
+    return parseWav(ab);
+  }
+
+  // ---------- analysis ----------
+  function downsample(mono, sr) {
+    const R = sr / SR2, n2 = Math.floor(mono.length / R), y = new Float32Array(n2);
+    for (let i = 0; i < n2; i++) { const a = Math.floor(i * R), b = Math.max(a + 1, Math.floor((i + 1) * R)); let s = 0; for (let k = a; k < b; k++) s += mono[k]; y[i] = s / (b - a); }
+    return y;
+  }
+  function makeFFT(n) {
+    const rev = new Uint32Array(n), cs = new Float32Array(n / 2), sn = new Float32Array(n / 2), bits = Math.log2(n);
+    for (let i = 0; i < n; i++) { let r = 0; for (let b = 0; b < bits; b++) r |= ((i >> b) & 1) << (bits - 1 - b); rev[i] = r; }
+    for (let i = 0; i < n / 2; i++) { cs[i] = Math.cos(2 * Math.PI * i / n); sn[i] = Math.sin(2 * Math.PI * i / n); }
+    return (re, im) => {
+      for (let i = 0; i < n; i++) { const j = rev[i]; if (j > i) { let a = re[i]; re[i] = re[j]; re[j] = a; a = im[i]; im[i] = im[j]; im[j] = a; } }
+      for (let size = 2; size <= n; size <<= 1) {
+        const half = size >> 1, step = n / size;
+        for (let s = 0; s < n; s += size) for (let k = 0; k < half; k++) {
+          const c = cs[k * step], d = -sn[k * step], i = s + k, j = i + half, xr = re[j] * c - im[j] * d, xi = re[j] * d + im[j] * c;
+          re[j] = re[i] - xr; im[j] = im[i] - xi; re[i] += xr; im[i] += xi;
+        }
+      }
+    };
+  }
+  const frameT = (f) => (f * H + N / 2) / SR2 + LAT;
+  const frameAt = (t, F) => clamp(Math.round(((t - LAT) * SR2 - N / 2) / H), 0, F - 1);
+
+  // dynamic-programming beat tracker; Pf = expected period (frames) at every frame
+  function track(loc, Pf, f0, f1, tight) {
+    const F = loc.length, cum = new Float32Array(F), back = new Int32Array(F).fill(-1);
+    for (let i = f0; i <= f1; i++) {
+      const P = Pf[i], lo = Math.max(1, Math.round(0.7 * P)), hi = Math.round(1.4 * P);
+      let bv = -1e9, bj = -1;
+      for (let d = lo; d <= hi; d++) { const j = i - d; if (j < f0) break; const l = Math.log(d / P), v = cum[j] - tight * l * l; if (v > bv) { bv = v; bj = j; } }
+      if (bj >= 0 && bv > 0) { cum[i] = loc[i] + bv; back[i] = bj; } else cum[i] = loc[i];
+    }
+    const mx = []; for (let i = Math.max(f0 + 1, 1); i < f1; i++) if (cum[i] > cum[i - 1] && cum[i] >= cum[i + 1]) mx.push(i);
+    let last = f1; if (mx.length) { const th = 0.5 * median(mx.map((i) => cum[i])); for (let k = mx.length - 1; k >= 0; k--) if (cum[mx[k]] > th) { last = mx[k]; break; } }
+    const fr = []; for (let i = last; i >= f0 && i >= 0; i = back[i]) fr.push(i);
+    return fr.reverse();
+  }
+  // fill to the ends of the music at the local period, never into silence
+  function extend(beats, t0, t1) {
+    if (beats.length < 2) return beats;
+    const head = median(beats.slice(1, 6).map((t, i) => t - beats[i])), tail = median(beats.slice(-5).map((t, i, a) => i ? t - a[i - 1] : NaN).filter((x) => x === x));
+    while (beats[0] - head >= t0 - 0.03) beats.unshift(beats[0] - head);
+    while (beats[beats.length - 1] + tail <= t1 + 0.03) beats.push(beats[beats.length - 1] + tail);
+    return beats;
+  }
+  // Steady songs: the lines follow the drums. A groove is a run of at least 32 beats that sit on one straight
+  // line (equal beats) within 12 ms, measured 8 beats each side. Before the first groove (a loose piano or vocal
+  // intro) the beats are put on that groove's own grid, continued back from its first 32 beats; after the last
+  // groove, on the last groove's grid. Everything from the first groove to the end of the last one is unchanged.
+  // share of the sound above 3.5 kHz (dB under the whole) in 0.4 s around each beat
+  function hiShare(y, SR, beats) {
+    const B = Math.round(SR * 0.05), nb = Math.floor(y.length / B), hi = new Float64Array(nb), all = new Float64Array(nb), a = Math.exp(-2 * Math.PI * 3500 / SR);
+    let h1 = 0, h2 = 0, p1 = 0, p2 = 0;
+    for (let k = 0; k < nb; k++) { let sh = 0, sa = 0; for (let i = k * B; i < (k + 1) * B; i++) { const x = y[i]; h1 = a * (h1 + x - p1); p1 = x; h2 = a * (h2 + h1 - p2); p2 = h1; sh += h2 * h2; sa += x * x; } hi[k] = sh; all[k] = sa; }
+    return Float32Array.from(beats, (t) => { const k0 = clamp(Math.floor((t - 0.2) / 0.05), 0, nb - 1), k1 = clamp(Math.ceil((t + 0.2) / 0.05), 0, nb - 1); let sh = 0, sa = 0; for (let k = k0; k <= k1; k++) { sh += hi[k]; sa += all[k]; } return 10 * Math.log10((sh + 1e-12) / (sa + 1e-12)); });
+  }
+  // where the drums come in after a song start: the biggest step up of the drum level (median of the 12 beats
+  // after minus the 12 before), searched in the first minute after the start; it counts when the step is at least
+  // 6 dB and the part after it is near the song's usual drum level. A step, not a threshold, so a little more or
+  // less gain, an offset or a faint noise does not move it. The drum level of a beat (dB) is the larger of its
+  // low-band hits against the song's 75th percentile and its high-band share against the song's median.
+  function drumEntry(beats, dm, from, dur) {
+    if (from == null || !dm) return null;
+    const nb = beats.length, med = (a) => { const q = a.slice().sort((x, y) => x - y); return q[q.length >> 1]; };
+    let i0 = 0; while (i0 < nb && beats[i0] < from - 0.03) i0++;
+    if (nb - i0 < 48) return null;
+    const lq = Array.from(dm.low.slice(i0)).sort((x, y) => x - y), LQ = lq[Math.floor(0.75 * (lq.length - 1))] || 1e-9, HM = med(Array.from(dm.hi.slice(i0)));
+    const drum = Float32Array.from(beats, (_, i) => Math.max(20 * Math.log10(Math.max(1e-6, dm.low[i]) / LQ), dm.hi[i] - HM));
+    const all = Array.from(drum.slice(i0));
+    const D = med(all), lim = from + Math.min(60, 0.4 * dur);
+    let best = null;
+    for (let i = i0 + 12; i + 12 <= nb && beats[i] <= lim; i++) {
+      const a = med(Array.from(drum.slice(i - 12, i))), b = med(Array.from(drum.slice(i, i + 12))), st = b - a;
+      if (st >= 6 && b >= D - 6 && (!best || st > best.st)) best = { i, st, t: beats[i] };
+    }
+    return best;
+  }
+  function grooveGrid(beats, P, t0, t1, from, drum, gate) {
+    const nb = beats.length, K = 16, ok = new Array(nb).fill(false);
+    // with a song start (a video's sound and a silence before it), nothing before the start can be a groove, and
+    // the windows never reach back over it
+    let s0 = 0; { const g0 = gate != null ? gate : from; if (g0 != null) while (s0 < nb && beats[s0] < g0 - 0.03) s0++; }
+    if (nb - s0 < 48) return { beats, runs: [] };
+    // a groove carries drums: around each beat (the median over the window) either the low-band hits are near the
+    // song's usual drum hits (kick, toms: at least half of its 75th percentile) or the share above 3.5 kHz is near
+    // the song's usual share (hats, snares, claps: at most 4 dB under its median). A quiet piano or a voice has
+    // neither, so straight-looking beats on it never count as a groove. Each beat takes the larger of itself and the
+    // next beat, so a kick/snare pattern that alternates does not make the window's median flip.
+    let dOK = null;
+    if (drum) {
+      const pair = (a) => Float32Array.from(a, (v, i) => Math.max(v, i + 1 < a.length ? a[i + 1] : v));
+      const lo = pair(drum.low), hs = pair(drum.hi), q = (a, p) => { const v = Array.from(a.slice(s0)).sort((x, y) => x - y); return v[Math.floor(p * (v.length - 1))]; };
+      const LQ = q(lo, 0.75) || 1e-9, HM = q(hs, 0.5);
+      dOK = new Array(nb).fill(true);
+      for (let i = s0; i < nb; i++) {
+        const w0 = clamp(i - K, s0, nb - 1 - 2 * K), med = (a) => { const m = Array.from(a.slice(w0, w0 + 2 * K + 1)).sort((x, y) => x - y); return m[m.length >> 1]; };
+        dOK[i] = med(lo) >= 0.5 * LQ || med(hs) >= HM - 4;
+      }
+    }
+    for (let i = s0; i < nb; i++) {
+      if (dOK && !dOK[i]) continue;
+      const w0 = clamp(i - K, s0, nb - 1 - 2 * K), w1 = w0 + 2 * K;   // near the ends the window stays inside the song
+      let sx = 0, sy = 0, sxx = 0, sxy = 0, n = 0; for (let k = w0; k <= w1; k++) { sx += k; sy += beats[k]; sxx += k * k; sxy += k * beats[k]; n++; }
+      const sl = (n * sxy - sx * sy) / (n * sxx - sx * sx), ic = (sy - sl * sx) / n; let q = 0; for (let k = w0; k <= w1; k++) { const r = beats[k] - (ic + sl * k); q += r * r; }
+      ok[i] = Math.sqrt(q / n) < 0.016 && Math.abs(beats[i] - (ic + sl * i)) < 0.03 && Math.abs(sl - P) / P < 0.02;
+    }
+    const runs = []; for (let i = 0; i < nb;) { if (!ok[i]) { i++; continue; } let j = i; while (j < nb && ok[j]) j++; if (j - i >= 32) runs.push([i, j - 1]); i = j; }
+    if (!runs.length) return { beats, runs: [] };
+    const fit = (a, b) => { let sx = 0, sy = 0, sxx = 0, sxy = 0, n = 0; for (let k = a; k <= b; k++) { sx += k; sy += beats[k]; sxx += k * k; sxy += k * beats[k]; n++; } const sl = (n * sxy - sx * sy) / (n * sxx - sx * sx); return { sl, ic: (sy - sl * sx) / n }; };
+    const a0 = runs[0][0];
+    const [, z1] = runs[runs.length - 1], out = [];
+    { const g = fit(a0, Math.min(runs[0][1], a0 + 127)), lo = from != null ? from - 0.03 : t0 - 0.03; for (let k = a0 - 1; ; k--) { const t = g.ic + g.sl * k; if (t < lo) break; out.unshift(t); }
+      if (from != null) { const keep = beats.filter((t) => t < (out.length ? out[0] : beats[a0]) - 0.6 * P); out.unshift(...keep); } }
+    for (let i = a0; i <= z1; i++) out.push(beats[i]);
+    { const g = fit(Math.max(runs[runs.length - 1][0], z1 - 127), z1); for (let k = z1 + 1; ; k++) { const t = g.ic + g.sl * k; if (t > t1 + 0.03) break; out.push(t); } }
+    return { beats: out, runs: runs.map(([a, b]) => [+beats[a].toFixed(2), +beats[b].toFixed(2)]) };
+  }
+  function phaseOf(beats, feats) {   // feats: arrays per beat; z-score each, sum per phase
+    const nb = beats.length; if (nb < 4) return 0;
+    const z = feats.map(([w, a]) => { let m = 0, s = 0; for (let i = 0; i < nb; i++) m += a[i]; m /= nb; for (let i = 0; i < nb; i++) s += (a[i] - m) * (a[i] - m); s = Math.sqrt(s / nb) || 1; return { w, a, m, s }; });
+    let best = 0, bv = -1e9;
+    for (let ph = 0; ph < 4; ph++) { let v = 0, c = 0; for (let i = ph; i < nb; i += 4) { for (const f of z) v += f.w * (f.a[i] - f.m) / f.s; c++; } v /= Math.max(1, c); if (v > bv) { bv = v; best = ph; } }
+    return best;
+  }
+
+  // Bar starts can move during a song (a break, a bar of 2, an edit): the downbeat score is read in 16-beat windows
+  // and followed with a Viterbi path over the 4 places; a move costs as much as about 2 windows of clear evidence.
+  // Returns [{start, at}] : from time `start` on, the bar starts at the beat `at` (and every 4 beats from it).
+  function barPlaces(beats, feats, phase0) {
+    const nb = beats.length, Wn = 16, hp = 4; if (nb < 3 * Wn) return null;
+    const z = feats.map(([w, a]) => { let m = 0, s2 = 0; for (let i = 0; i < nb; i++) m += a[i]; m /= nb; for (let i = 0; i < nb; i++) s2 += (a[i] - m) * (a[i] - m); s2 = Math.sqrt(s2 / nb) || 1; return { w, a, m, s: s2 }; });
+    const per = (i) => { let v = 0; for (const q of z) v += q.w * (q.a[i] - q.m) / q.s; return v; };
+    const pv = new Float32Array(nb); for (let i = 0; i < nb; i++) pv[i] = per(i);
+    const wins = []; for (let a = 0; a + Wn <= nb; a += hp) { const sc = [0, 0, 0, 0], c = [0, 0, 0, 0]; for (let i = a; i < a + Wn; i++) { sc[i % 4] += pv[i]; c[i % 4]++; } wins.push({ a, sc: sc.map((x, k) => x / Math.max(1, c[k])) }); }
+    const pen = 20, cost = [], back = [];
+    wins.forEach((w, k) => { const c = [0, 0, 0, 0], bk = [0, 0, 0, 0];
+      for (let p = 0; p < 4; p++) { if (!k) { c[p] = w.sc[p] + (p === phase0 % 4 ? 0.01 : 0); continue; } let bv = -1e18; for (let q = 0; q < 4; q++) { const v = cost[k - 1][q] - (p === q ? 0 : pen); if (v > bv) { bv = v; bk[p] = q; } } c[p] = bv + w.sc[p]; }
+      cost.push(c); back.push(bk); });
+    const path = new Array(wins.length); { let bp = 0; for (let p = 1; p < 4; p++) if (cost[wins.length - 1][p] > cost[wins.length - 1][bp]) bp = p; for (let k = wins.length - 1; k >= 0; k--) { path[k] = bp; bp = back[k][bp]; } }
+    const out = []; path.forEach((p, k) => { if (!out.length || out[out.length - 1].p !== p) { const i = out.length ? wins[k].a + (Wn >> 1) : 0; out.push({ p, i }); } });
+    // the move itself: the strongest bar start of the new place within 2 bars of the window change (so the result
+    // does not depend on where the 4-beat window grid happens to fall)
+    return out.map((o, k) => { if (!k) { let j = 0; while (j % 4 !== o.p) j++; return { start: -Infinity, at: beats[Math.min(j, nb - 1)] }; }
+      let best = -1, bv = -1e18; for (let j = o.i - 8; j <= o.i + 8; j++) if (j > 0 && j < nb && j % 4 === o.p && pv[j] > bv + 1e-9) { bv = pv[j]; best = j; }
+      if (best < 0) { best = o.i; while (best % 4 !== o.p) best++; best = Math.min(best, nb - 1); }
+      return { start: beats[best - 1] + 1e-3, at: beats[best] }; });
+  }
+
+  async function analyze(mono, sr, prog) {
+    prog = prog || (() => {});
+    const y = downsample(mono, sr), n2 = y.length, dur = mono.length / sr;
+    const F = Math.max(1, Math.floor((n2 - N) / H) + 1);
+    if (dur < 3 || F < 64) throw new Error("The song is too short to find a beat (under 3 seconds).");
+    const fft = makeFFT(N), win = new Float32Array(N); for (let i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (N - 1));
+    const NB = Math.min(N / 2 - 1, Math.round(1000 / (SR2 / N))), lowBins = Math.max(3, Math.round(170 / (SR2 / N)));
+    const re = new Float32Array(N), im = new Float32Array(N), prev = new Float32Array(N / 2), cur = new Float32Array(N / 2);
+    const flux = new Float32Array(F), low = new Float32Array(F), rms = new Float32Array(F), pc = new Float32Array(F), SP = new Float32Array(F * NB), CH = new Float32Array(F * 12);
+    for (let f = 0; f < F; f++) {
+      const o = f * H; for (let i = 0; i < N; i++) { re[i] = (y[o + i] || 0) * win[i]; im[i] = 0; }
+      fft(re, im); let s = 0, sl = 0, wide = 0;
+      for (let b = 1; b < N / 2; b++) {
+        const mg = Math.hypot(re[b], im[b]), m = Math.log1p(8 * mg), d = m - Math.max(prev[b - 1] || 0, prev[b], prev[b + 1] || 0);   // vibrato-proof flux (max over neighbour bins)
+        if (d > 0) { s += d; if (b < lowBins) sl += d; if (d > 0.2 && b >= 14) wide++; }
+        cur[b] = m; if (b <= NB) SP[f * NB + b - 1] = m;
+        const hz = b * SR2 / N; if (hz >= 80 && hz <= 2000) { const pcl = ((Math.round(12 * Math.log2(hz / 261.63)) % 12) + 12) % 12; CH[f * 12 + pcl] += mg; }
+      }
+      prev.set(cur);
+      flux[f] = s; low[f] = sl; pc[f] = wide / (N / 2 - 14);
+      let q = 0; const c = o + N / 2; for (let i = c - H; i < c + H; i++) { const v = y[i] || 0; q += v * v; } rms[f] = Math.sqrt(q / (2 * H));
+      if (f % 1500 === 0) { prog(5 + 50 * f / F, "Reading the rhythm"); await tick(); }
+    }
+    const norm = (a) => {
+      const hw = Math.max(1, Math.round(0.25 * FPS)), ps = new Float64Array(F + 1), e = new Float32Array(F);
+      for (let i = 0; i < F; i++) ps[i + 1] = ps[i] + a[i];
+      let sq = 0; for (let i = 0; i < F; i++) { const a0 = Math.max(0, i - hw), a1 = Math.min(F, i + hw + 1), v = Math.max(0, a[i] - (ps[a1] - ps[a0]) / (a1 - a0)); e[i] = v; sq += v * v; }
+      const sd = Math.sqrt(sq / F) || 1; for (let i = 0; i < F; i++) e[i] /= sd; return e;
+    };
+    const env = norm(flux), lenv = norm(low);
+
+    // where the music is (no beats in silence at the start or end)
+    const rs = Array.from(rms).sort((a, b) => a - b), rTop = rs[Math.floor(0.95 * (F - 1))] || 1e-6, thr = 0.03 * rTop, need = Math.round(0.1 * FPS);
+    let f0 = -1, f1 = -1;
+    for (let i = 0, run = 0; i < F; i++) { run = rms[i] > thr ? run + 1 : 0; if (run >= need) { f0 = i - need + 1; break; } }
+    for (let i = F - 1, run = 0; i >= 0; i--) { run = rms[i] > thr ? run + 1 : 0; if (run >= need) { f1 = i + need - 1; break; } }
+    if (rTop < 1e-4 || f0 < 0 || f1 - f0 < 64) throw new Error("The song is silent or too quiet to find a beat.");
+    const t0 = Math.max(0, frameT(f0) - 0.03), t1 = Math.min(dur, frameT(f1));
+
+    // ---------- tempo by folding (metrical) ----------
+    // The onset curve is folded onto a candidate BAR length in ~20 s windows. At the true bar the pattern lines up
+    // bar after bar (sharp profile), whatever the groove is (straight, 3+3+2, maqsoum, saidi, swing); at 1.5x / 0.75x
+    // confusions (a dotted 3-part gap) it smears. Windows are scored separately, so a phase jump after a break or a
+    // little live drift costs nothing. The beat is then the bar / 4 (or / 3 for triple time), octave by a soft prior.
+    prog(58, "Finding the tempo"); await tick();
+    const NBIN = 24;
+    const foldSharp = (E, a, b, per) => {   // per in frames (fractional); returns noise-corrected profile variance / mean^2
+      const sum = new Float64Array(NBIN), cnt = new Float64Array(NBIN); let m = 0, q = 0, n = 0;
+      for (let i = a; i < b; i++) { const v = E[i]; let ph = ((i - a) % per) / per * NBIN; const k = ph | 0; sum[k] += v; cnt[k]++; m += v; q += v * v; n++; }
+      if (n < 2 || m <= 0) return 0; m /= n; const ve = q / n - m * m; let vp = 0, c = 0;
+      for (let k = 0; k < NBIN; k++) if (cnt[k]) { const d = sum[k] / cnt[k] - m; vp += d * d; c++; }
+      vp /= Math.max(1, c); return (vp - ve * NBIN / n) / (m * m);
+    };
+    const winsOf = (len, hopS) => { const w = []; const L = Math.round(len * FPS), hp = Math.round(hopS * FPS); for (let a = f0; a + L <= f1 + 1; a += hp) w.push([a, a + L]); if (!w.length) w.push([f0, f1]); return w; };
+    const GW = winsOf(20, 10), loc0 = (E, per) => { let s = 0; for (const [a, b] of GW) s += foldSharp(E, a, b, per); return s / GW.length; };
+    const det = new Float32Array(F); for (let i = 0; i < F; i++) det[i] = env[i] + 0.7 * lenv[i];
+    // bars for beats of 55..210 BPM in 4/4 (= 1.14..4.36 s), coarse log scan then refine
+    const bMin = 4 * FPS * 60 / 210, bMax = 4 * FPS * 60 / 55, cand = [];
+    for (let per = bMin; per <= bMax; per *= 1.002) cand.push([per, loc0(det, per)]);
+    const peaks = []; for (let i = 1; i < cand.length - 1; i++) if (cand[i][1] > cand[i - 1][1] && cand[i][1] >= cand[i + 1][1] && cand[i][1] > 0) peaks.push(cand[i]);
+    peaks.sort((x, y) => y[1] - x[1]);
+    const refine = (per) => { let bp = per, bv = loc0(det, per); for (let r = -0.004; r <= 0.004; r += 0.0002) { const p = per * (1 + r), v = loc0(det, p); if (v > bv) { bv = v; bp = p; } } return [bp, bv]; };
+    const top = peaks.slice(0, 6).map((p) => refine(p[0]));
+    if (!top.length) top.push([4 * FPS * 60 / 118, 0]);
+    // prefer the shorter of two bars that are 2x apart when both are about equally sharp (a 2-bar fold repeats a 1-bar one)
+    top.sort((x, y) => y[1] - x[1]);
+    let bar = top[0][0], barV = top[0][1];
+    for (const [p, v] of top) if (p < bar && Math.abs(bar / p - 2) < 0.03 && v > 0.8 * barV) { bar = p; barV = v; }
+    const runner = top.find(([p]) => Math.abs(p / bar - 1) > 0.03 && Math.abs(p / bar - 2) > 0.03 && Math.abs(bar / p - 2) > 0.03);
+    // beat: bar / 4 (simple) or bar / 3 (triple), compared at the beat level; then the octave
+    const beatSharp = (per) => { let s = 0; for (const [a, b] of GW) s += foldSharp(det, a, b, per); return s / GW.length; };
+    const sub = beatSharp(bar / 3) > 1.25 * beatSharp(bar / 4) && beatSharp(bar / 3) > beatSharp(bar / 2) ? 3 : 4;
+    const prior = (bpm) => Math.exp(-0.5 * Math.pow(Math.log2(bpm / 118) / 0.8, 2));
+    let P = bar / sub; { let bp = P, bv = -1; for (const k of [0.5, 1, 2]) { const p = P * k, bpm = 60 * FPS / p; if (bpm < 55 || bpm > 210) continue; const v = prior(bpm); if (v > bv) { bv = v; bp = p; } } P = bp; }
+    let bpmG = 60 * FPS / P;
+    const gridStrength = (E, Pp, off) => { let s = 0, c = 0; for (let x = f0 + off; x <= f1; x += Pp) { const i = Math.round(x); let m = 0; for (let k = -2; k <= 2; k++) m = Math.max(m, E[i + k] || 0); s += m; c++; } return c ? s / c : 0; };
+    const bestOff = (E, Pp) => { let bo = 0, bv = -1; for (let o = 0; o < Pp; o += 1) { const v = gridStrength(E, Pp, o); if (v > bv) { bv = v; bo = o; } } return [bo, bv]; };
+    const midRatio = (E, Pp) => { const [o, v] = bestOff(E, Pp); return v > 0 ? gridStrength(E, Pp, o + Pp / 2) / v : 0; };
+    let octave = "auto";
+    if (bpmG < 105 && bpmG * 2 <= 205 && Math.max(midRatio(env, P), midRatio(lenv, P)) >= 0.85) { P /= 2; octave = "doubled"; }
+    else if ((bpmG > 180 && Math.max(midRatio(env, 2 * P), midRatio(lenv, 2 * P)) < 0.35) ||
+             (bpmG >= 100 && bpmG / 2 >= 55 && Math.max(midRatio(env, 2 * P), midRatio(lenv, 2 * P)) < 0.15 && beatSharp(2 * P) > 1.3 * beatSharp(P))) { P *= 2; octave = "halved"; }   // every other beat empty: the slower tempo
+    bpmG = 60 * FPS / P;
+    const barBeats = Math.max(1, Math.round(bar / P));
+
+    // local tempo (changes, ramps): the same fold on the bar, in 12 s windows, within ±25% of the global bar
+    prog(66, "Following tempo changes"); await tick();
+    const Wf = Math.round(12 * FPS), hop = Math.round(2 * FPS), centers = [], periods = [];
+    for (let c = f0 + (Wf >> 1); c <= Math.max(f0 + (Wf >> 1), f1 - (Wf >> 1)); c += hop) {
+      const a = Math.max(f0, c - (Wf >> 1)), b = Math.min(f1, c + (Wf >> 1));
+      let bp = bar, bv = -1e9;
+      for (let r = 0.8; r <= 1.25; r *= 1.003) { const v = foldSharp(det, a, b, bar * r) - 2.0 * Math.pow(Math.log(r), 2); if (v > bv) { bv = v; bp = bar * r; } }
+      centers.push(c); periods.push(bp / barBeats);
+    }
+    const sm = periods.map((_, i) => median(periods.slice(Math.max(0, i - 3), i + 4)));
+    // a tempo that only wobbles a little is a steady song: use the global period everywhere
+    { const q = sm.slice().sort((x, y) => x - y), lo = q[Math.floor(0.1 * (q.length - 1))] || P, hi = q[Math.floor(0.9 * (q.length - 1))] || P;
+      if (Math.max(hi, P) / Math.min(lo, P) < 1.04) for (let i = 0; i < sm.length; i++) sm[i] = P; }
+    const Pf = new Float32Array(F).fill(P);
+    if (centers.length) for (let i = 0; i < F; i++) { let k = 0; while (k + 1 < centers.length && centers[k + 1] <= i) k++; const c0 = centers[k], c1 = nn(centers[k + 1], c0); Pf[i] = c1 > c0 && i > c0 ? sm[k] + (sm[k + 1] - sm[k]) * (i - c0) / (c1 - c0) : sm[k]; }
+    const tempoDebug = { bar: bar / FPS, barSharp: +barV.toFixed(3), sub, runnerUpBpm: runner ? +(60 * FPS * barBeats / runner[0]).toFixed(1) : null, runnerSharp: runner ? +runner[1].toFixed(3) : null,
+                         top: top.map(([p, v]) => ({ barS: +(p / FPS).toFixed(4), bpm4: +(4 * 60 * FPS / p).toFixed(1), sharp: +v.toFixed(3) })) };
+
+    prog(72, "Placing the beats"); await tick();
+    const loc = new Float32Array(F);
+    for (let i = 0; i < F; i++) { const sg = Math.max(1, Pf[i] / 32), gw = Math.ceil(3 * sg); let s = 0, ws = 0; for (let k = -gw; k <= gw; k++) { const j = i + k; if (j < 0 || j >= F) continue; const w = Math.exp(-0.5 * (k / sg) * (k / sg)); s += w * (env[j] + 0.5 * lenv[j]); ws += w; } loc[i] = s / ws; }
+    // bar template: in a steady song the strong places of the groove (e.g. 3+3+2) are learnt from the whole song,
+    // then each 8 s window finds where that pattern sits (so a jump after a break is followed), and the tracker is
+    // pulled to the beats of the pattern instead of to whatever onset is loudest (a syncopated hit, a vocal).
+    const steady = sm.every((p) => p === P);
+    let barShift = null, tplDebug = null, grooveAt = null, gridFill = false;
+    if (steady && barBeats >= 2) {
+      const NB2 = 48, per = P * barBeats, Ww = Math.round(8 * FPS), hw = Math.round(2 * FPS), prof = [];
+      for (let a0 = f0; a0 < f1; a0 += hw) {
+        const a1 = Math.min(f1, a0 + Ww), sum = new Float64Array(NB2), cnt = new Float64Array(NB2);
+        for (let i = a0; i < a1; i++) { const k = Math.floor((((i - f0) % per) + per) % per / per * NB2) % NB2; sum[k] += det[i]; cnt[k]++; }
+        const p = new Float64Array(NB2); let m = 0; for (let k = 0; k < NB2; k++) { p[k] = cnt[k] ? sum[k] / cnt[k] : 0; m += p[k]; } m /= NB2;
+        let v = 0; for (let k = 0; k < NB2; k++) { p[k] -= m; v += p[k] * p[k]; }
+        prof.push({ a0, a1, p, sharp: m > 0 ? Math.sqrt(v / NB2) / m : 0 });
+      }
+      // beat place per window, folded at the BEAT on the absolute grid (anchored at the music's start): a
+      // syncopated groove has more of its hits on the beat than between (3+3+2: 2 of 3), so this is unambiguous.
+      // The place is then followed through the song with a Viterbi path: it may creep a bin at a time (period
+      // rounding, live drift) and may jump only cheaply where the groove is quiet (intro, break).
+      const step = NB2 / barBeats, NS = Math.round(step);
+      const eM = prof.map((w) => { let s2 = 0; for (let i = w.a0; i < w.a1; i++) s2 += det[i]; return s2 / Math.max(1, w.a1 - w.a0); });
+      const eMed = eM.slice().sort((x, y) => x - y)[eM.length >> 1] || 0;
+      const sharpQ = prof.map((w) => w.sharp).sort((x, y) => x - y), good = sharpQ[Math.floor(0.5 * (sharpQ.length - 1))] || 0;
+      const conf = prof.map((w, i) => w.sharp >= 0.5 * good && eM[i] >= 0.35 * eMed);
+      const sc = prof.map((w) => { const v = new Float64Array(NS); for (let ph = 0; ph < NS; ph++) { let s2 = 0; for (let j = 0; j < barBeats; j++) { const k = Math.round(ph + j * step); s2 += w.p[k % NB2] + 0.5 * (w.p[(k + 1) % NB2] + w.p[(k + NB2 - 1) % NB2]); } v[ph] = s2; }
+        let m = 0, q = 0; for (const x of v) { m += x; q += x * x; } m /= NS; const sd = Math.sqrt(Math.max(1e-12, q / NS - m * m)); for (let ph = 0; ph < NS; ph++) v[ph] = (v[ph] - m) / sd; return v; });
+      const nW = prof.length, cost = [], back = [];
+      for (let w = 0; w < nW; w++) {
+        const c = new Float64Array(NS), bk = new Int32Array(NS), gain = conf[w] ? 1 : 0.15;
+        for (let ph = 0; ph < NS; ph++) {
+          if (!w) { c[ph] = gain * sc[w][ph]; continue; }
+          let bv = -1e18, bj = 0; const jump = conf[w] && conf[w - 1] ? 6 : 0.5;
+          for (let q = 0; q < NS; q++) { const d = Math.min((ph - q + NS) % NS, (q - ph + NS) % NS), pen = d === 0 ? 0 : d === 1 ? 0.3 : jump; const v = cost[w - 1][q] - pen; if (v > bv) { bv = v; bj = q; } }
+          c[ph] = bv + gain * sc[w][ph]; bk[ph] = bj;
+        }
+        cost.push(c); back.push(bk);
+      }
+      const shifts = new Array(nW); { let bp = 0; for (let ph = 1; ph < NS; ph++) if (cost[nW - 1][ph] > cost[nW - 1][bp]) bp = ph; for (let w = nW - 1; w >= 0; w--) { shifts[w] = bp; bp = back[w][bp]; } }
+      const phi = 0;
+      barShift = shifts; tplDebug = { step, conf: conf.map((x) => +x), shifts }; gridFill = true;
+      // groove strength at any time: the window's bar profile (z-scored) at that place in the bar
+      grooveAt = (t) => { const i = frameAt(t, F), w = prof[Math.min(prof.length - 1, Math.max(0, Math.floor((i - f0) / hw)))];
+        const pos = Math.floor(((((i - f0) % per) + per) % per) / per * NB2) % NB2; let m = 0, q = 0; for (const v of w.p) { q += v * v; } const sd = Math.sqrt(q / NB2) || 1;
+        for (let d = -1; d <= 1; d++) m = Math.max(m, w.p[(pos + d + NB2) % NB2]); return m / sd; };
+      const sig = Math.max(1, P / 9); let mean = 0; for (let i = f0; i <= f1; i++) mean += loc[i]; mean /= Math.max(1, f1 - f0 + 1);
+      for (let i = f0; i <= f1; i++) {
+        const w = Math.min(prof.length - 1, Math.floor((i - f0) / hw)), sh = shifts[w];
+        // frames of the expected beats: bin (phi + j*step - sh) of the bar fold anchored at f0
+        const pos = ((((i - f0) % per) + per) % per) / per * NB2, rel = (((pos - phi - sh) % step) + step) % step;
+        const d = Math.min(rel, step - rel) / NB2 * per, comb = Math.exp(-0.5 * (d / sig) * (d / sig));
+        loc[i] = loc[i] * (0.2 + comb) + 0.3 * mean * comb;
+      }
+    }
+    let beats = track(loc, Pf, f0, f1, 300).map(frameT);
+    beats = extend(beats, t0, t1).filter((t) => t >= t0 - 0.03 && t <= t1 + 0.03);
+    let grooveFrom = null, drumIn = null;
+    const preAt = attacksOf(y, SR2, 0, Math.min(dur, 62), -14), ss = songStartOf(y, SR2, dur, preAt);
+    if (gridFill) { const drum = { hi: hiShare(y, SR2, beats), low: Float32Array.from(beats, (t) => { const f = frameAt(t, F); let m = 0; for (let k = -2; k <= 2; k++) m = Math.max(m, lenv[clamp(f + k, 0, F - 1)]); return m; }) };
+      drumIn = drumEntry(beats, drum, ss.start, dur);
+      const g = grooveGrid(beats, P / FPS, t0, t1, ss.start, drum, drumIn ? drumIn.t : null); beats = g.beats; tplDebug.groove = g.runs; if (g.runs.length) grooveFrom = g.runs[0][0];
+      tplDebug.drumIn = drumIn && { t: +drumIn.t.toFixed(3), step: +drumIn.st.toFixed(1) }; }
+    const bpm = bpmOf(beats, 60 * FPS / P);
+    // confidence: how much more onset there is on the beats than between them, and how clear the bar fold was
+    const confidence = (() => { let on = 0, all = 0, n = 0; for (const t of beats) { const i = frameAt(t, F); let m = 0; for (let k = -2; k <= 2; k++) m = Math.max(m, loc[clamp(i + k, 0, F - 1)]); on += m; n++; }
+      for (let i = f0; i <= f1; i++) all += loc[i]; all /= Math.max(1, f1 - f0 + 1); on /= Math.max(1, n);
+      const r = all > 0 ? on / all : 0, sep = runner ? barV / Math.max(1e-6, runner[1]) : 2;
+      return +clamp(0.5 * clamp((r - 1.2) / 1.8, 0, 1) + 0.5 * clamp((sep - 1) / 1.5, 0, 1), 0, 1).toFixed(2); })();
+    const tempoCurve = centers.map((c, i) => ({ t: frameT(c), bpm: 60 * FPS / sm[i] }));
+    const tb = tempoCurve.map((x) => x.bpm), variable = tb.length > 2 && (Math.max(...tb) / Math.min(...tb) > 1.04);
+
+    // downbeat: bass onset, harmony (chroma) change and accent per beat
+    const feats = (() => {
+      const nb = beats.length, bass = new Float32Array(nb), acc = new Float32Array(nb), chg = new Float32Array(nb), chroma = [];
+      for (let i = 0; i < nb; i++) {
+        const f = frameAt(beats[i], F); for (let k = -2; k <= 2; k++) { const j = clamp(f + k, 0, F - 1); bass[i] = Math.max(bass[i], lenv[j]); acc[i] = Math.max(acc[i], env[j]); }
+        const a = f + 1, b = Math.max(a + 1, frameAt(i + 1 < nb ? beats[i + 1] : Math.min(dur, beats[i] + 0.5), F)); const c = new Float32Array(12);
+        for (let g = a; g < b && g < F; g++) for (let k = 0; k < 12; k++) c[k] += CH[g * 12 + k]; chroma.push(c);
+      }
+      // harmony change over the bar before vs the bar from this beat (4 beats each)
+      const sumC = (i0, i1) => { const c = new Float32Array(12); for (let i = Math.max(0, i0); i < Math.min(nb, i1); i++) for (let k = 0; k < 12; k++) c[k] += chroma[i][k]; return c; };
+      for (let i = 1; i < nb; i++) { const A = sumC(i - 4, i), B = sumC(i, i + 4); let ab = 0, aa = 0, bb = 0; for (let k = 0; k < 12; k++) { ab += A[k] * B[k]; aa += A[k] * A[k]; bb += B[k] * B[k]; } chg[i] = aa && bb ? 1 - ab / Math.sqrt(aa * bb) : 0; }
+      return [[1.0, chg], [0.8, bass], [0.4, acc]];
+    })();
+    const phase = phaseOf(beats, feats);
+    // groove strength per beat, minus its 2-beat alternation (a backbeat says nothing about where the bar starts)
+    const gfeat = grooveAt ? (() => { const g = Float32Array.from(beats, (t) => grooveAt(t)), v = new Float32Array(g.length);
+      for (let i = 0; i < g.length; i++) { const a = g[i - 2] != null ? g[i - 2] : g[i + 2], c = g[i + 2] != null ? g[i + 2] : g[i - 2]; v[i] = g[i] - 0.5 * (a + c); } return [[1.0, v]]; })() : [];
+    const phaseG = phase;   // the bar start for the whole song: harmony, bass and accent (the groove only finds moves)
+    let downbeats = barPlaces(beats, feats.concat(gfeat), phaseG);
+    if (downbeats && downbeats.length < 2) downbeats = null;   // one bar place all through: A.phase says it all
+
+    // sections from loudness: Calm / Build / Peak
+    prog(86, "Reading the song's shape"); await tick();
+    const W = 0.5, wn = Math.floor(SR2 * W), nE = Math.max(1, Math.floor(n2 / wn)); let energy = new Array(nE).fill(0);
+    for (let k = 0; k < nE; k++) { let s = 0; for (let i = 0; i < wn; i++) { const v = y[k * wn + i] || 0; s += v * v; } energy[k] = Math.sqrt(s / wn); }
+    const emx = Math.max(1e-9, ...energy); energy = energy.map((v) => v / emx);
+    const esm = energy.map((_, i) => { let s = 0, c = 0; for (let k = -3; k <= 3; k++) if (energy[i + k] !== undefined) { s += energy[i + k]; c++; } return s / c; });
+    const labs = esm.map((v) => (v >= 0.72 ? "peak" : v <= 0.32 ? "calm" : "build"));
+    let sections = []; { let st = 0, cur = labs[0]; for (let i = 1; i < labs.length; i++) if (labs[i] !== cur && (i - st) * W >= 4) { sections.push({ label: cur, start: st * W, end: i * W }); st = i; cur = labs[i]; } sections.push({ label: cur, start: st * W, end: dur }); }
+    sections = sections.reduce((acc, s) => { const p = acc[acc.length - 1]; if (p && p.label === s.label) p.end = s.end; else acc.push(s); return acc; }, []);
+
+    // hits, breaks, impacts, rolls (from the original M6 Beats, used by Smart + sensitivity)
+    prog(92, "Finding hits and rolls"); await tick();
+    const ev = events(env, rms, pc, beats, bpm, F, dur, rTop);
+    prog(100, "Done");
+    // sound fingerprint (for finding the same song again in another file): onset curve at FPS/2 and a 12-note
+    // chroma at 10 per second, both bytes. No audio can be rebuilt from it.
+    const fp = (() => { const no = F >> 1, onset = new Uint8Array(no); for (let k = 0; k < no; k++) onset[k] = Math.min(255, Math.round(32 * Math.max(env[2 * k], env[2 * k + 1] || 0)));
+      const nc = Math.floor(F / (FPS / 10)), chroma = new Uint8Array(nc * 12);
+      for (let k = 0; k < nc; k++) { const c = new Float64Array(12), a0 = Math.round(k * FPS / 10), a1 = Math.min(F, Math.round((k + 1) * FPS / 10)); for (let g = a0; g < a1; g++) for (let q = 0; q < 12; q++) c[q] += CH[g * 12 + q];
+        let m = 0; for (let q = 0; q < 12; q++) m = Math.max(m, c[q]); for (let q = 0; q < 12; q++) chroma[k * 12 + q] = m > 0 ? Math.round(255 * c[q] / m) : 0; }
+      return { v: 1, t0: frameT(0), orate: FPS / 2, crate: 10, dur, onset, chroma }; })();
+    // the song's real start, and before the first groove the attacks that Smart puts its lines on
+    const intro = (() => {
+      const L = ss.level;
+      // the intro ends on the bar line nearest to where the drums come in (a bar line, so a step found a beat or
+      // two earlier or later gives the same end), else where the first groove starts
+      const barAt = (t) => { const nb = beats.length; if (!nb) return t; const near = (x) => { let j = 0; for (let k = 0; k < nb; k++) if (Math.abs(beats[k] - x) < Math.abs(beats[j] - x)) j = k; return j; };
+        let r = phaseG; if (downbeats) { let d = downbeats[0]; for (const x of downbeats) if (x.start == null || t >= x.start) d = x; r = near(d.at); }
+        let bj = -1; for (let k = 0; k < nb; k++) if (((k - r) % 4 + 4) % 4 === 0 && (bj < 0 || Math.abs(beats[k] - t) < Math.abs(beats[bj] - t))) bj = k; return bj < 0 ? t : beats[bj]; };
+      const from = ss.start != null ? ss.start : t0, e0 = drumIn ? barAt(drumIn.t) : grooveFrom, end = e0 != null && e0 - from > 4 * 60 / Math.max(40, bpm) * 2 ? e0 : null;
+      const attacks = [];   // intro lines go on the grid now; only the start is refined on what is heard
+      let start = ss.start; if (start != null) { const a = attacks.concat(attacksOf(y, SR2, start - 0.05, start + 0.3, L)).filter((x) => Math.abs(x.t - start) < 0.06).sort((p, q) => q.s - p.s)[0]; if (a) start = a.t; }
+      if (start != null && !attacks.some((x) => Math.abs(x.t - start) < 1e-3)) attacks.unshift({ t: start, s: 99, lv: 0 });
+      return { start, end, level: Math.round(L), attacks };
+    })();
+    // no beats before the song (a video's sound, a silence): the grid extended back from the groove stops at the start
+    let phaseOut = phaseG, preBeats = null;
+    if (intro.start != null) { let k = 0; while (k < beats.length && beats[k] < intro.start - 0.03) k++; if (k && beats.length - k >= 4) {
+      // bar places found before the start move to the same place among the kept beats (modulo 8, so Smart's
+      // every-8-beats places stay too)
+      if (downbeats) downbeats = downbeats.map((d) => { let j = 0; for (let q = 0; q < beats.length; q++) if (Math.abs(beats[q] - d.at) < Math.abs(beats[j] - d.at)) j = q; if (j >= k) return d; j += 8 * Math.ceil((k - j) / 8); return j < beats.length ? Object.assign({}, d, { at: beats[j] }) : d; });
+      preBeats = beats.slice(0, k); beats = beats.slice(k); phaseOut = (((phaseG - k) % 8) + 8) % 8; } }   // kept modulo 8, like the 8-beat places
+    // preBeats: the dropped beats, only so Smart's loudness levels per bar stay what they were (cuts(), see there)
+    return { version: 6, preBeats, preNext: preBeats ? beats[0] : null, intro, fp, bpm, beats, phase: phaseOut, phase0: phaseOut, downbeats, octave, confidence, debug: Object.assign(tempoDebug, { tpl: tplDebug }), region: { start: t0, end: t1 }, tempoCurve, variable, sections, energy, energyStep: W, dur, hits: ev.hits, events: ev.events, sig: Array.from(env), sigRate: FPS };
+  }
+
+  function events(env, rms, pc, beats, bpm, F, dur, rTop) {
+    const sorted = Array.from(env).sort((a, b) => a - b), p99 = sorted[Math.floor(0.99 * (F - 1))] || 1;
+    const beatLen = 60 / bpm, blk = Math.max(1, Math.round(0.5 * FPS)), nBlk = Math.ceil(F / blk), bmax = new Float32Array(nBlk);
+    for (let i = 0; i < F; i++) { const k = (i / blk) | 0; if (env[i] > bmax[k]) bmax[k] = env[i]; }
+    const locMax = (i) => { const k = (i / blk) | 0; let p = 1e-6, n = 1e-6; for (let j = Math.max(0, k - 4); j <= k; j++) if (bmax[j] > p) p = bmax[j]; for (let j = k; j <= Math.min(nBlk - 1, k + 4); j++) if (bmax[j] > n) n = bmax[j]; return Math.max(env[i], Math.min(p, n)); };
+    const hits = [];
+    for (let i = 3; i < F - 3; i++) {
+      const v = env[i]; if (v < 0.5) continue; let ok = true; for (let k = 1; ok && k <= 3; k++) if (env[i - k] > v || env[i + k] >= v) ok = false; if (!ok) continue;
+      const l = v / locMax(i); if (l < 0.12) continue;
+      const a = env[i - 1], c = env[i + 1], den = a - 2 * v + c, t = frameT(i) + (den < 0 ? 0.5 * (a - c) / den : 0) * H / SR2;
+      let lo = 0, hi = beats.length; while (lo < hi) { const m = (lo + hi) >> 1; if (beats[m] < t) lo = m + 1; else hi = m; }
+      const db = Math.min(Math.abs(nn(beats[lo], 1e9) - t), Math.abs(nn(beats[lo - 1], -1e9) - t));
+      hits.push({ t, s: Math.min(1, v / p99), l: Math.min(1, l), onBeat: db < 0.04, p: Math.max(pc[i - 1], pc[i], pc[i + 1]) });
+    }
+    const prs = new Float64Array(F + 1); for (let i = 0; i < F; i++) prs[i + 1] = prs[i] + rms[i];
+    const mean = (a, b) => { a = Math.max(0, Math.round(a)); b = Math.min(F, Math.round(b)); return b > a ? (prs[b] - prs[a]) / (b - a) : 0; };
+    const fAt = (t) => frameAt(t, F);
+    const breaks = []; { let i = Math.round(FPS); while (i < F - Math.round(0.8 * FPS)) {
+      const ref = mean(i - 2.2 * FPS, i - 0.25 * FPS); if (ref < 0.12 * rTop || rms[i] >= 0.12 * ref) { i++; continue; }
+      let j = i; while (j < F && rms[j] < 0.12 * ref) j++;
+      const len = (j - i) / FPS; if (len >= 0.2 && len <= 4 && j < F - Math.round(0.5 * FPS) && mean(j, j + 0.5 * FPS) >= 0.3 * ref) breaks.push({ start: frameT(i) - LAT, end: frameT(j) - LAT });
+      i = j + 1; } }
+    const impacts = [], addImp = (t, kind, s) => { const o = impacts.find((x) => Math.abs(x.t - t) < 2); if (!o) impacts.push({ t, kind, s }); else if (s > o.s) { o.t = t; o.kind = kind; o.s = s; } };
+    for (const h of hits) { if (h.s < 0.7) continue; const f = fAt(h.t), before = mean(f - 2 * FPS, f - 0.06 * FPS), after = mean(f + 0.2 * FPS, f + 2.5 * FPS); if (after >= 2 * before && after >= 0.4 * rTop) addImp(h.t, "jump", h.s + after / (before + 1e-9) / 10); }
+    for (const b of breaks) { const h = hits.find((x) => x.t >= b.end - 0.06 && x.t <= b.end + 0.2 && x.l >= 0.3); if (h) addImp(h.t, "after-break", 2 + h.s); }
+    impacts.forEach((x) => { x.score = 99; });
+    const strong = hits.filter((h) => h.l >= 0.3), FAST = 0.36 * beatLen, runs = [];
+    for (let i = 0; i < strong.length - 1;) { let j = i; while (j + 1 < strong.length && strong[j + 1].t - strong[j].t <= FAST) j++; if (j - i >= 3) runs.push([i, j]); i = j + 1; }
+    for (let k = runs.length - 1; k > 0; k--) if (strong[runs[k][0]].t - strong[runs[k - 1][1]].t <= 1.1 * beatLen) { runs[k - 1][1] = runs[k][1]; runs.splice(k, 1); }
+    const rolls = runs.map(([a, z]) => {
+      const seg = strong.slice(a, z + 1), gaps = []; for (let k = 1; k < seg.length; k++) gaps.push(seg[k].t - seg[k - 1].t);
+      const lg = gaps.map((g) => Math.log2(g)), irr = lg.map((v) => Math.abs(v - Math.round(v - lg[0]) - lg[0])).reduce((x, y) => x + y, 0) / lg.length;
+      const ps = seg.map((h) => h.p).sort((x, y) => x - y), perc = ps[ps.length >> 1];
+      return { start: seg[0].t, end: seg[seg.length - 1].t, hits: seg.map((h) => h.t), score: 0.35 * Math.min(1, (seg.length - 3) / 5) + 0.35 * (1 - Math.min(1, irr / 0.25)) + 0.3 * Math.min(1, perc / 0.55) };
+    });
+    const inRoll = (h) => rolls.some((r) => h.t >= r.start - 0.03 && h.t <= r.end + 0.03);
+    const cand = [];
+    for (const h of hits) { if (h.s < 0.7 || inRoll(h)) continue; const f = fAt(h.t), before = mean(f - 0.35 * FPS, f - 0.04 * FPS), after = mean(f + 0.03 * FPS, f + 0.5 * FPS); if (after >= 0.5 * rTop && after >= 1.6 * before) cand.push({ t: h.t, kind: "hit", s: h.s, score: after / (before + 1e-9) }); }
+    cand.sort((x, y) => y.score - x.score);
+    for (const c of cand) if (!impacts.some((x) => Math.abs(x.t - c.t) < 1.2)) impacts.push(c);
+    impacts.sort((x, y) => x.t - y.t);
+    return { hits, events: { rolls, breaks, impacts } };
+  }
+
+  // ---------- tempo edits (each returns a new analysis) ----------
+  const copy = (A, beats, phase, extra) => Object.assign({}, A, { beats, phase: ((phase % 4) + 4) % 4, bpm: bpmOf(beats, A.bpm) }, extra || {});
+  function double(A) {
+    const b = A.beats, out = [];
+    for (let i = 0; i < b.length; i++) { out.push(b[i]); if (i + 1 < b.length) out.push((b[i] + b[i + 1]) / 2); }
+    if (b.length > 1 && b[b.length - 1] + (b[b.length - 1] - b[b.length - 2]) / 2 <= A.region.end + 0.03) out.push(b[b.length - 1] + (b[b.length - 1] - b[b.length - 2]) / 2);
+    return copy(A, out, 2 * A.phase, { downbeats: null, phase0: null });
+  }
+  function half(A) {
+    const b = A.beats, keep = b.filter((_, i) => ((i - A.phase) % 2 + 2) % 2 === 0);
+    const first = b.findIndex((_, i) => ((i - A.phase) % 2 + 2) % 2 === 0), bars = Math.floor(((first - A.phase) % 8 + 8) % 8 / 2);
+    return copy(A, keep, (4 - bars) % 4, { downbeats: null, phase0: null });
+  }
+  function shiftBar(A, n) { return copy(A, A.beats.slice(), A.phase + (n || 0)); }
+  function setBpm(A, bpm) {
+    bpm = Number(bpm); if (!(bpm >= 30 && bpm <= 300)) throw new Error("Type a tempo between 30 and 300 BPM.");
+    const sig = Float32Array.from(A.sig), F = sig.length, P = 60 * FPS / bpm, Pf = new Float32Array(F).fill(P), loc = new Float32Array(F), sg = Math.max(1, P / 32), gw = Math.ceil(3 * sg);
+    for (let i = 0; i < F; i++) { let s = 0, ws = 0; for (let k = -gw; k <= gw; k++) { const j = i + k; if (j < 0 || j >= F) continue; const w = Math.exp(-0.5 * (k / sg) * (k / sg)); s += w * sig[j]; ws += w; } loc[i] = s / ws; }
+    const f0 = frameAt(A.region.start, F), f1 = frameAt(A.region.end, F);
+    let beats = track(loc, Pf, f0, f1, 1200).map(frameT);
+    // steady grid at exactly this tempo, aligned to the tracked beats (least squares on the phase)
+    if (beats.length > 1) { const p = 60 / bpm, off = median(beats.map((t) => ((t - beats[0]) / p - Math.round((t - beats[0]) / p)) * p)); const s0 = beats[0] + off; beats = []; for (let k = Math.ceil((A.region.start - 0.03 - s0) / p); s0 + k * p <= A.region.end + 0.03; k++) beats.push(s0 + k * p); }
+    const B = copy(A, beats, 0, { bpm, downbeats: null, phase0: null });
+    // keep the bar start nearest to the old one
+    if (A.beats.length > A.phase) { const t = A.beats[A.phase]; let bi = 0; beats.forEach((x, i) => { if (Math.abs(x - t) < Math.abs(beats[bi] - t)) bi = i; }); B.phase = bi % 4; }
+    return B;
+  }
+  function tapTempo(times) {
+    const t = (times || []).slice(-9); if (t.length < 3) return 0;
+    const iv = t.slice(1).map((x, i) => x - t[i]).filter((d) => d > 0.2 && d < 2); if (iv.length < 2) return 0;
+    return Math.round(600 / median(iv)) / 10;
+  }
+
+  // ---------- cut lists ----------
+  // Smart: the cut rate follows the song's energy, always on the beat grid, sections whole bars long.
+  //   Calm: every 8 beats (4 if it is not very quiet) · Build: every 4, every 2 in the last 2 bars before a Peak
+  //   Peak: every 2, and every beat for one bar from each strong hit · never two cuts closer than ~0.4 s.
+  // ---------- where the song really starts, and the audible attacks of its intro ----------
+  // A file often has something before the song: a video's own sound, a silence, then the music. The start is the
+  // first clear attack after the last silence (>= 0.7 s, 30 dB under the song) in the first part of the file, when
+  // what comes before it is clearly quieter than the song (6 dB). A song that starts at once has no start mark.
+  function songStartOf(y, SR, dur, at) {
+    const B = Math.round(SR * 0.1), nb = Math.floor(y.length / B), lv = new Float32Array(nb);
+    for (let k = 0; k < nb; k++) { let s2 = 0; for (let i = k * B; i < (k + 1) * B; i++) s2 += y[i] * y[i]; lv[k] = 10 * Math.log10(s2 / B + 1e-12); }
+    const med = (a) => { const c = Array.from(a).sort((p, q) => p - q); return c.length ? c[c.length >> 1] : -120; };
+    const L = med(lv), lim = Math.min(nb, Math.round(Math.min(60, 0.3 * dur) * 10));
+    let gap = null;
+    for (let k = 0; k < lim;) { if (lv[k] >= L - 30) { k++; continue; } let j = k; while (j < nb && lv[j] < L - 30) j++; if (j - k >= 7 && j < nb) gap = [k, j]; k = j; }
+    if (!gap) return { start: null, level: L };
+    if (gap[0] > 0 && med(lv.subarray(0, gap[0])) > L - 6) return { start: null, level: L };   // the part before is the song itself
+    // the first attack in the last 0.5 s of the silence or after it that the SONG follows: for 0.3 s the level stays
+    // near the song's level (a short click followed by silence is not the start)
+    const t = Math.max(gap[0] * 0.1, gap[1] * 0.1 - 0.5), first = at.find((a) => a.t >= t && sustained(y, SR, a.t, L, 12, 18));
+    return { start: first ? first.t : gap[1] * 0.1, level: L };
+  }
+  // after an attack at t: the level over 0.3 s (six 50 ms blocks) is on average within `mean` dB of the song level L
+  // and never more than `low` dB under it
+  function sustained(y, SR, t, L, mean, low) {
+    const B = Math.round(SR * 0.05), a = Math.round((t + 0.01) * SR); if (a < 0 || a + 6 * B > y.length) return false;
+    let sum = 0, mn = 1e9; for (let k = 0; k < 6; k++) { let s2 = 0; for (let i = a + k * B; i < a + (k + 1) * B; i++) s2 += y[i] * y[i]; const d = 10 * Math.log10(s2 / B + 1e-12); sum += d; mn = Math.min(mn, d); }
+    return sum / 6 >= L - mean && mn >= L - low;
+  }
+  // attacks, 60-2000 Hz: 5 ms energy envelope in dB; rise = the most after (40 ms) minus the least before (40 ms);
+  // the attack time is the steepest 5 ms step. Strength counts only when the level after is near the song's level.
+  function attacksOf(y, SR, t0, t1, L) {
+    // the level of the 60-2000 Hz band in 1 ms steps of a 15 ms window: steps this small (and a window that
+    // overlaps) keep the found attacks and their sizes the same when the song sits a few ms earlier or later
+    const H = Math.max(1, Math.round(SR * 0.001)), HW = 7, a0 = Math.max(0, Math.floor((t0 - 0.2) * SR / H)), a1 = Math.min(Math.floor(y.length / H), Math.ceil((t1 + 0.2) * SR / H));
+    if (a1 - a0 < 200) return [];
+    const n = a1 - a0, e = new Float32Array(n), ah = Math.exp(-2 * Math.PI * 60 / SR), al = 1 - Math.exp(-2 * Math.PI * 2000 / SR);
+    let hp = 0, px = a0 * H > 0 ? y[a0 * H - 1] : 0, l1 = 0, l2 = 0;
+    const p2 = new Float64Array(n + 1);   // running sum of the band's power per 1 ms step
+    for (let i = 0; i < n; i++) { let s2 = 0; for (let k = 0; k < H; k++) { const x = y[(a0 + i) * H + k] || 0; hp = ah * (hp + x - px); px = x; l1 += al * (hp - l1); l2 += al * (l1 - l2); s2 += l2 * l2; } p2[i + 1] = p2[i] + s2; }
+    for (let i = 0; i < n; i++) { const lo = Math.max(0, i - HW), hi = Math.min(n, i + HW + 1); e[i] = 10 * Math.log10((p2[hi] - p2[lo]) / ((hi - lo) * H) + 1e-12); }
+    // rise: the top of the next 40 ms over the median of the 60 ms before (a median, not one quiet moment)
+    const W = 40, B = 60, PK = 60, rise = new Float32Array(n), out = [], buf = new Float32Array(B);
+    for (let i = B; i < n - W; i++) { let mx = -1e9; for (let k = 0; k < W; k++) mx = Math.max(mx, e[i + k]); for (let k = 0; k < B; k++) buf[k] = e[i - B + k]; buf.sort(); rise[i] = Math.round((mx - (buf[B / 2 - 1] + buf[B / 2]) / 2) * 100) / 100; }
+    for (let i = B + PK; i < n - W - PK; i++) {
+      if (rise[i] < 8 || rise[i - 1] === rise[i]) continue;   // a flat top is taken once, from its first point
+      let p1 = i; while (p1 + 1 < n && rise[p1 + 1] === rise[i]) p1++;
+      let pk = true; for (let k = 1; k <= PK && pk; k++) if (rise[i - k] > rise[i] || (p1 + k < n && rise[p1 + k] > rise[i])) pk = false;
+      if (!pk) continue;
+      const c = (i + p1) >> 1;
+      // the attack time, on a finer and smoother level (2.5 ms steps, 10 ms window): the first point that is half
+      // way (in dB) from the level before the hit (median of the 60 ms before) to its top (the 50 ms after)
+      const t = fineAttack(y, SR, (a0 + c) * H / SR), r2 = fineAttack.rise; if (t == null || t < t0 - 0.05 || t > t1) continue;
+      let lv = -1e9; for (let k = 0; k < 40; k++) lv = Math.max(lv, e[clamp(Math.round(t * SR / H) - a0 + k, 0, n - 1)]);
+      if (!sustained(y, SR, t, L, 15, 25)) continue;   // a click, or a sound far under the song: never a line
+      out.push({ t: Math.round(t * 10000) / 10000, s: +(r2 * clamp((lv - (L - 30)) / 15, 0, 1)).toFixed(2), lv: Math.round(lv) });
+    }
+    return out;
+  }
+  function fineAttack(y, SR, tc) {
+    const h = Math.round(SR * 0.0025), w = Math.round(SR * 0.01), c0 = Math.round(tc * SR), lo = c0 - Math.round(0.09 * SR), m = 64;
+    if (lo < 0 || c0 + Math.round(0.08 * SR) + w >= y.length) return null;
+    const e = new Float32Array(m), ah = Math.exp(-2 * Math.PI * 60 / SR), al = 1 - Math.exp(-2 * Math.PI * 2000 / SR);
+    let hp = 0, px = y[lo - 1] || 0, l1 = 0, l2 = 0; const f = new Float32Array(m * h + w);
+    for (let i = 0; i < f.length; i++) { const x = y[lo + i] || 0; hp = ah * (hp + x - px); px = x; l1 += al * (hp - l1); l2 += al * (l1 - l2); f[i] = l2 * l2; }
+    for (let k = 0; k < m; k++) { let s2 = 0; for (let i = k * h; i < k * h + w; i++) s2 += f[i]; e[k] = 10 * Math.log10(s2 / w + 1e-12); }
+    const kc = Math.round((c0 - lo) / h), before = Array.from(e.subarray(Math.max(4, kc - 24), Math.max(5, kc - 2))).sort((p, q) => p - q), pre = before[before.length >> 1];
+    let top = -1e9; for (let k = kc; k < Math.min(m, kc + 20); k++) top = Math.max(top, e[k]);
+    if (!(top - pre >= 6)) return null;
+    const half = Math.max(pre + 0.5 * (top - pre), top - 15);   // out of silence: where it is heard, not the first trace
+    for (let k = Math.max(1, kc - 12); k < Math.min(m, kc + 20); k++) if (e[k] >= half && e[k - 1] < half) {
+      const fr = (half - e[k - 1]) / Math.max(1e-6, e[k] - e[k - 1]);
+      const t = Math.round(((lo + (k - 1 + fr) * h + w / 2) / SR) * 10000) / 10000;   // window centre
+      fineAttack.rise = top - pre;   // the hit's size on this smoother level (median before, top after)
+      return t;
+    }
+    return null;
+  }
+  // Before the drums come in (song start to intro.end), Smart and every 4 / 8 beats put lines on the beat grid
+  // every 4 (8) beats, counted from the song's first note when it sits on the grid (within 45 ms), else on the
+  // drums' bar places; an intro line closer than that many beats to the first line of the drums is left out.
+  // Every 1 / 2 beats, and songs with no drum entry, only lose the lines before the song.
+  function applyIntro(A, list, mode, b, barRef) {
+    if (!A.intro) return list;
+    const st = A.intro.start, end = A.intro.end;
+    let out = st != null ? list.filter((c) => c.t >= st - 0.03) : list;   // no lines before the song (a video's sound, a silence)
+    const step = mode === "smart" || Number(mode) === 4 ? 4 : Number(mode) === 8 ? 8 : 0;
+    if (step && end != null && b.length) {
+      const from = st != null ? st : A.region.start;
+      let i0 = 0; for (let k = 0; k < b.length; k++) if (Math.abs(b[k] - from) < Math.abs(b[i0] - from)) i0 = k;
+      if (!(Math.abs(b[i0] - from) <= 0.045)) {   // the first note is off the grid: the drums' bar places
+        while (i0 < b.length && b[i0] < from - 0.03) i0++;
+        while (i0 < b.length && (((i0 - barRef(i0)) % step) + step) % step !== 0) i0++;
+      }
+      const g = out.find((c) => c.t >= end - 1e-6);
+      let jD = b.length; if (g) { jD = 0; for (let k = 0; k < b.length; k++) if (Math.abs(b[k] - g.t) < Math.abs(b[jD] - g.t)) jD = k; }
+      const intro = [];
+      for (let j = i0; j < b.length && b[j] < end - 1e-6; j += step) {
+        if (g && jD - j < step) break;
+        intro.push({ t: j === i0 && Math.abs(b[j] - from) <= 0.045 ? from : b[j], kind: j === i0 ? "key" : "bar", name: j === i0 ? "start" : "" });
+      }
+      out = intro.concat(out.filter((c) => c.t < from - 0.03 || c.t >= end - 1e-6));
+    }
+    return out.sort((x, y) => x.t - y.t);
+  }
+
+  function smartCuts(A, o, b, barRef) {
+    const nb = b.length; if (nb < 2) return [];
+    const isBar = (i) => (((i - barRef(i)) % 4) + 4) % 4 === 0;
+    const bars = []; for (let i = 0; i < nb; i++) if (isBar(i)) bars.push(i);
+    if (!bars.length || bars[0] > 0) bars.unshift(0);
+    const eAt = (t) => { const k = Math.floor(t / (A.energyStep || 0.5)); return A.energy[Math.max(0, Math.min(A.energy.length - 1, k))] || 0; };
+    const barE = bars.map((i, k) => { const t0 = b[i], t1 = k + 1 < bars.length ? b[bars[k + 1]] : b[nb - 1] + 0.5; let s2 = 0, c = 0; for (let t = t0; t < t1; t += 0.25) { s2 += eAt(t); c++; } return c ? s2 / c : 0; });
+    const q = barE.slice().sort((x, y) => x - y), pc = (p) => q[Math.min(q.length - 1, Math.floor(p * (q.length - 1)))];
+    const lo = pc(0.3), hi = pc(0.72), vq = pc(0.12);
+    // label per bar with hysteresis, then no section shorter than 4 bars (it joins the neighbour closest in energy)
+    let lab = barE.map((e) => (e >= hi ? 2 : e <= lo ? 0 : 1));
+    for (let k = 1; k < lab.length; k++) { const e = barE[k]; if (lab[k - 1] === 2 && lab[k] === 1 && e >= hi * 0.93) lab[k] = 2; if (lab[k - 1] === 0 && lab[k] === 1 && e <= lo * 1.08) lab[k] = 0; }
+    for (let pass = 0; pass < 3; pass++) {
+      const runs = []; for (let k = 0; k < lab.length;) { let j = k; while (j < lab.length && lab[j] === lab[k]) j++; runs.push([k, j]); k = j; }
+      runs.forEach(([a, z], r) => { if (z - a >= 4 || runs.length < 2) return; const mean = barE.slice(a, z).reduce((x, y) => x + y, 0) / (z - a);
+        const pl = r > 0 ? lab[runs[r - 1][0]] : null, nl = r + 1 < runs.length ? lab[runs[r + 1][0]] : null;
+        const lv = (l) => (l === 2 ? hi : l === 0 ? lo : (lo + hi) / 2);
+        const to = pl == null ? nl : nl == null ? pl : (Math.abs(lv(pl) - mean) <= Math.abs(lv(nl) - mean) ? pl : nl);
+        for (let k = a; k < z; k++) lab[k] = to; });
+    }
+    const name = ["calm", "build", "peak"], out = [];
+    const strong = (A.events && A.events.impacts || []).filter((x) => x.kind !== "hit" || x.score >= Math.max(1.5, 3.2 - 2.4 * clamp(o.sensitivity, 0, 100) / 100)).map((x) => x.t);
+    const nearBeat = (t) => { let lo2 = 0, hi2 = nb - 1; while (lo2 < hi2) { const m = (lo2 + hi2) >> 1; if (b[m] < t) lo2 = m + 1; else hi2 = m; } return lo2 > 0 && Math.abs(b[lo2 - 1] - t) < Math.abs(b[lo2] - t) ? lo2 - 1 : lo2; };
+    const burst = new Set(); strong.forEach((t) => { const i = nearBeat(t); if (Math.abs(b[i] - t) < 0.12) for (let k = 0; k < 4; k++) burst.add(i + k); });
+    for (let k = 0; k < bars.length; k++) {
+      const i0 = bars[k], i1 = k + 1 < bars.length ? bars[k + 1] : nb, L = lab[k];
+      let n = L === 0 ? (barE[k] <= vq ? 8 : 4) : L === 1 ? 4 : 2;
+      if (L === 1 && ((lab[k + 1] === 2) || (lab[k + 2] === 2))) n = 2;   // run-up into a peak
+      // 8-beat rate counts bars inside the section, so it starts on the section's first bar
+      let s0 = k; while (s0 > 0 && lab[s0 - 1] === L) s0--;
+      for (let i = i0; i < i1; i++) {
+        const pos = i - i0, inBar = pos === 0;
+        const take = n === 8 ? inBar && (k - s0) % 2 === 0 : n === 4 ? inBar : n === 2 ? pos % 2 === 0 : true;
+        if (take || (L === 2 && burst.has(i))) out.push({ t: b[i], kind: inBar ? (k === s0 ? "key" : "bar") : "beat", name: inBar && k === s0 ? name[L][0].toUpperCase() + name[L].slice(1) : "", section: name[L] });
+      }
+    }
+    const P = (b[nb - 1] - b[0]) / Math.max(1, nb - 1), gap = Math.max(0.4, Math.min(0.9 * P, 0.45)), res = [];
+    for (const m of out) { if (m.t < A.region.start - 0.03 || m.t > A.region.end + 0.03) continue; if (res.length && m.t - res[res.length - 1].t < gap - 1e-6) continue; res.push(m); }
+    return res;
+  }
+
+  function cuts(A, o) {
+    o = Object.assign({ every: "smart", sensitivity: 50, minGap: 0.12 }, o || {});
+    // the beats dropped before the song still count for Smart's loudness levels and the bar count, so lines after
+    // the start stay what they were; used only while A.beats is still the list they were cut from
+    const pre = Array.isArray(A.preBeats) && A.preBeats.length && A.beats.length && A.preNext === A.beats[0] ? A.preBeats : [];
+    const b = pre.length ? pre.concat(A.beats) : A.beats, out = [], every = { calm: 8, build: 4, peak: 2 };
+    if (pre.length) A = Object.assign({}, A, { phase: A.phase + pre.length, phase0: A.phase0 == null ? null : A.phase0 + pre.length });
+    const secAt = (t) => (A.sections.find((s) => t >= s.start - 1e-6 && t < s.end) || { label: "build" }).label;
+    // index of a bar start for beat i: from the bar places found in the song (moved by Earlier/Later), else A.phase
+    const near = (t) => { let lo = 0, hi = b.length - 1; while (lo < hi) { const m = (lo + hi) >> 1; if (b[m] < t) lo = m + 1; else hi = m; } return lo > 0 && Math.abs(b[lo - 1] - t) < Math.abs(b[lo] - t) ? lo - 1 : lo; };
+    const dbs = A.downbeats && A.downbeats.length ? A.downbeats.map((d) => ({ start: d.start, j: near(d.at) })) : null, sh = (A.phase - (A.phase0 == null ? A.phase : A.phase0));
+    const barRef = (i) => { if (!dbs) return A.phase; let d = dbs[0]; for (const x of dbs) if (b[i] >= x.start) d = x; return d.j + sh; };
+    if (o.every === "smart") return applyIntro(A, smartCuts(A, o, b, barRef), "smart", b, barRef);
+    for (let i = 0; i < b.length; i++) {
+      const k = (((i - barRef(i)) % 8) + 8) % 8, n = Number(o.every);
+      if (k % n === 0) out.push({ t: b[i], kind: k % 4 === 0 ? "bar" : "beat", name: "" });
+    }
+    // Smart never cuts closer than about one beat (a hit right next to a bar line is one cut, not two)
+    if (o.every === "smart" && b.length > 2) { const iv = b.slice(1).map((t, i) => t - b[i]).sort((x, y) => x - y); o.minGap = Math.max(o.minGap, 0.9 * iv[iv.length >> 1]); }
+    const res = [];   // first one wins (keys come first), never two closer than minGap, only inside the music
+    for (const m of out) { if (m.t < A.region.start - 0.03 || m.t > A.region.end + 0.03) continue; if (res.some((x) => Math.abs(x.t - m.t) < o.minGap - 1e-6)) continue; res.push(m); }
+    return applyIntro(A, res.sort((x, y) => x.t - y.t), o.every, b, barRef);
+  }
+
+  // ---------- song time -> sequence time, frames ----------
+  function toSequence(times, clip) {
+    const sp = Number(clip.speed) || 1, a = Number(clip.inPoint) || 0, z = clip.outPoint == null ? Infinity : Number(clip.outPoint);
+    if (sp <= 0) throw new Error("Reversed clips are not supported. Remove the reverse, then try again.");
+    return times.filter((t) => t >= a - 1e-6 && t <= z + 1e-6).map((t) => Number(clip.start) + (t - a) / sp);
+  }
+  function snap(times, ticksPerFrame) {
+    const tpf = Number(ticksPerFrame); if (!(tpf > 0)) return times.slice();
+    return times.map((t) => Math.round(t * TICKS / tpf) * tpf / TICKS);
+  }
+  function frameDur(ticksPerFrame) { return Number(ticksPerFrame) / TICKS; }
+
+  return { decode, parseWav, analyze, half, double, setBpm, shiftBar, tapTempo, cuts, toSequence, snap, frameDur, TICKS };
+});

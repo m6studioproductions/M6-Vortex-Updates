@@ -1,0 +1,94 @@
+/*
+ * M6 Vortex - Beat Sync song folders.
+ *   My Songs: %APPDATA%\M6Vortex\my_songs\<id>.json - saved by the person, on this computer only; panel updates and
+ *             the release tool never touch it.
+ *   M6 Songs: <panel>\songs\<id>.json - beats made by M6 Studio, read-only, shipped by the normal signed update.
+ *   Owner outbox: %APPDATA%\M6Vortex\m6_songs_outbox\<id>.json - songs the owner marked "Send to clients";
+ *             tools/collect_m6_songs.js copies them into the source (src\panel_cep\songs) for the next release.
+ * An entry holds the name, the beats and cuts (beatsave.js state), the content key and the sound fingerprint.
+ * No audio, no path, no personal data. Every file read is untrusted: size, JSON, fields and ranges are checked.
+ */
+(function (root, factory) {
+  var api = factory(root.M6BeatSave || (typeof require === "function" ? require("./beatsave.js") : null),
+                    root.M6SongPrint || (typeof require === "function" ? require("./songprint.js") : null));
+  if (typeof module === "object" && module.exports) module.exports = api;
+  if (typeof window !== "undefined") window.M6SongLib = api;
+})(typeof window !== "undefined" ? window : this, function (SV, SP) {
+  "use strict";
+  var FORMAT = 1, MAX_FILE = 1024 * 1024, MAX_FILES = 1000, MAX_BEATS = 20000;
+  var ID = /^[0-9a-f]{16}$/;
+
+  function cleanName(n) { n = String(n == null ? "" : n).split(/[\\\/]/).pop().replace(/\.(mp3|wav|m4a|aac|flac|ogg|aif|aiff|mp4|mov)$/i, "").replace(/[\u0000-\u001f]/g, "").trim(); return n.slice(0, 120) || "Untitled song"; }
+  function newId(crypto) { return crypto.randomBytes(8).toString("hex"); }
+
+  function validEntry(e) {
+    if (!e || typeof e !== "object" || e.format !== FORMAT || !ID.test(String(e.id)) || typeof e.name !== "string" || e.name.length > 200) return false;
+    if (e.key != null && !/^[0-9a-f]{32}$/.test(String(e.key))) return false;
+    if (!SV.valid(e.state) || e.state.beats.length > MAX_BEATS || e.state.cuts.length > MAX_BEATS) return false;
+    var last = e.state.beats.length ? e.state.beats[e.state.beats.length - 1] : 0; if (!(last >= 0 && last < 1800)) return false;
+    if (e.fp != null && !SP.decode(e.fp)) return false;
+    return true;
+  }
+  function readEntry(fs, f) {
+    try { var st = fs.statSync(f); if (!st.isFile() || st.size > MAX_FILE) return null;
+      var e = JSON.parse(fs.readFileSync(f, "utf8").replace(/^\uFEFF/, "")); return validEntry(e) ? e : null; } catch (x) { return null; }
+  }
+  function writeAtomic(fs, f, obj) { var t = f + ".tmp"; fs.writeFileSync(t, JSON.stringify(obj)); fs.renameSync(t, f); }
+
+  // one folder of entries
+  function folder(fs, path, dir, readOnly) {
+    function list() {
+      var names; try { names = fs.readdirSync(dir); } catch (x) { return []; }
+      var out = [];
+      names.filter(function (n) { return /^[0-9a-f]{16}\.json$/.test(n); }).slice(0, MAX_FILES).forEach(function (n) {
+        var e = readEntry(fs, path.join(dir, n)); if (e && e.id + ".json" === n) out.push(e); });
+      return out.sort(function (a, b) { return String(b.saved || "").localeCompare(String(a.saved || "")) || a.name.localeCompare(b.name); });
+    }
+    function get(id) { return ID.test(String(id)) ? readEntry(fs, path.join(dir, id + ".json")) : null; }
+    var api = { dir: dir, list: list, get: get };
+    if (!readOnly) {
+      api.put = function (e) { if (!validEntry(e)) return false; try { fs.mkdirSync(dir, { recursive: true }); writeAtomic(fs, path.join(dir, e.id + ".json"), e); return true; } catch (x) { return false; } };
+      api.remove = function (id) { if (!ID.test(String(id))) return false; try { fs.unlinkSync(path.join(dir, id + ".json")); return true; } catch (x) { return false; } };
+    }
+    return api;
+  }
+
+  // make an entry from the panel's current state
+  function makeEntry(o) {
+    return { format: FORMAT, id: o.id, kind: o.kind || "my", name: cleanName(o.name), key: o.key || null, fp: o.fp ? SP.encode(o.fp) : null,
+             saved: o.saved || new Date().toISOString(), state: o.state };
+  }
+
+  // can the saved entry be used on this analysis? -> { ok, shift, exact, reason }
+  function fit(entry, A, key) {
+    if (!entry) return { ok: false, reason: "Nothing saved." };
+    if (key && entry.key && key === entry.key) return { ok: true, shift: 0, exact: true };
+    var a = entry.fp ? SP.decode(entry.fp) : null;
+    if (!a || !A || !A.fp) return { ok: false, reason: "This song was saved without its sound print, so it can only be used on the very same file." };
+    var m = SP.match(a, A.fp);
+    if (m.ok) return { ok: true, shift: m.shift, exact: false, score: m.score };
+    var r = entry.state.bpm / A.bpm, d = a.dur / A.fp.dur;
+    // a faster file is shorter AND has a higher tempo, by the same amount
+    if (Math.abs(r - 1) > 0.008 && Math.abs(r - 1) < 0.15 && Math.abs(d * r - 1) < 0.03) return { ok: false, reason: "This file is a faster or slower copy of the song, so the saved beats would not fit." };
+    return { ok: false, reason: m.reason };
+  }
+  // the saved state moved onto the new file's time line
+  function shiftState(s, shift, dur) {
+    var mv = function (t) { return Math.round((t + shift) * 10000) / 10000; }, inT = function (t) { return t >= -0.03 && t <= dur + 0.03; };
+    var o = JSON.parse(JSON.stringify(s));
+    if (!shift) return o;
+    var nb0 = o.beats.length;
+    o.beats = o.beats.map(mv);
+    var cut = 0; while (cut < o.beats.length && !inT(o.beats[cut])) cut++;   // beats before the new start drop off; the bar place follows
+    o.beats = o.beats.filter(inT);
+    if (cut && typeof o.phase === "number") { o.phase = (((o.phase - cut) % 4) + 4) % 4; if (o.phase0 != null) o.phase0 = (((o.phase0 - cut) % 4) + 4) % 4; }
+    o.cuts = o.cuts.map(function (c) { return Object.assign({}, c, { t: mv(c.t) }); }).filter(function (c) { return inT(c.t); });
+    if (o.downbeats) o.downbeats = o.downbeats.map(function (d) { return { start: d.start == null ? null : mv(d.start), at: mv(d.at) }; });
+    return o;
+  }
+  // the M6 Studio owner's PC: the update signing key file is there. Only its existence is checked; it is never read.
+  function isOwner(fs, path, home) { try { return !!home && fs.statSync(path.join(home, ".m6vortex", "update_signing_key.pem")).isFile(); } catch (x) { return false; } }
+  // the entry as shipped to clients: kind "m6"; the content key stays (a client with the very same file is found at once)
+  function forClients(e) { return { format: FORMAT, id: e.id, kind: "m6", name: e.name, key: e.key || null, fp: e.fp, saved: e.saved, state: e.state }; }
+  return { FORMAT: FORMAT, folder: folder, isOwner: isOwner, forClients: forClients, makeEntry: makeEntry, validEntry: validEntry, fit: fit, shiftState: shiftState, cleanName: cleanName, newId: newId };
+});
